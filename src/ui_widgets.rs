@@ -314,27 +314,22 @@ pub fn choice_grid_view<S: 'static>(
                 (Color::srgb(0x94a3b8), 1.5, Color::srgb(0x475569))
             };
 
-            let mut tile_inner = el().size(tile_size, tile_size).radius(6.0);
-            if let Some(px) = textures.get_choice_pixels(&item.id, idx, &item.choices[idx]) {
-                tile_inner = tile_inner.child(
-                    el().size(tile_size, tile_size)
-                        .absolute(0.0, 0.0)
-                        .pixels_fit(&px, SurfaceFit::Fit),
+            let mut badge_bar = row()
+                .w(tile_size)
+                .h(18.0)
+                .justify_between()
+                .center_y()
+                .child(
+                    el().size(20.0, 18.0)
+                        .radius(4.0)
+                        .fill(badge_bg)
+                        .center()
+                        .child(
+                            text(format!("{}", idx + 1))
+                                .font(font_bold(11.0))
+                                .color(Color::WHITE),
+                        ),
                 );
-            }
-
-            tile_inner = tile_inner.child(
-                el().size(22.0, 20.0)
-                    .absolute(2.0, 2.0)
-                    .radius(4.0)
-                    .fill(badge_bg)
-                    .center()
-                    .child(
-                        text(format!("{}", idx + 1))
-                            .font(font_bold(11.0))
-                            .color(Color::WHITE),
-                    ),
-            );
 
             if reveal && (is_correct || is_selected) {
                 let mark_icon = if is_correct {
@@ -342,23 +337,29 @@ pub fn choice_grid_view<S: 'static>(
                 } else {
                     &icons::X_MARK
                 };
-                tile_inner = tile_inner.child(
-                    el().size(22.0, 20.0)
-                        .absolute(tile_size - 24.0, 2.0)
+                badge_bar = badge_bar.child(
+                    el().size(20.0, 18.0)
                         .radius(4.0)
                         .fill(badge_bg)
                         .center()
-                        .child(icon(mark_icon, 12.0).color(Color::WHITE)),
+                        .child(icon(mark_icon, 11.0).color(Color::WHITE)),
                 );
             }
 
-            let mut card = el()
+            let mut tile_img = el().size(tile_size, tile_size).radius(4.0);
+            if let Some(px) = textures.get_choice_pixels(&item.id, idx, &item.choices[idx]) {
+                tile_img = tile_img.pixels_fit(&px, SurfaceFit::Fit);
+            }
+
+            let mut card = col()
                 .key(format!("choice-{}-{}", item.id, idx))
                 .padding(6.0)
+                .gap(4.0)
                 .radius(10.0)
                 .fill(Color::WHITE)
                 .border(border_w, border_color)
-                .child(tile_inner);
+                .child(badge_bar)
+                .child(tile_img);
 
             if !disabled {
                 card = card
