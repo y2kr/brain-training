@@ -379,6 +379,7 @@ pub fn explanation_panel_view(
     textures: &TextureCache,
     item: &MatrixItem,
     selected_idx: Option<usize>,
+    user_rt_ms: Option<u64>,
     visual_diff: Option<&VisualComparison>,
     k: &Kit,
 ) -> El {
@@ -414,6 +415,21 @@ pub fn explanation_panel_view(
     };
 
     let mut meta_parts = vec![format!("Category: {}", item.rule_category)];
+    if let Some(ms) = user_rt_ms {
+        let user_s = ms as f64 / 1000.0;
+        let delta_s = item
+            .norm_rt_ms
+            .map(|n_ms| {
+                let d = user_s - (n_ms as f64 / 1000.0);
+                if d <= 0.0 {
+                    format!(" ({:.1}s faster)", -d)
+                } else {
+                    format!(" (+{:.1}s slower)", d)
+                }
+            })
+            .unwrap_or_default();
+        meta_parts.push(format!("Your RT: {:.1}s{}", user_s, delta_s));
+    }
     if let Some(acc) = item.norm_accuracy {
         let rt_s = item
             .norm_rt_ms

@@ -70,6 +70,7 @@ pub struct LearnState {
     hints_shown: usize,
     overlay: OverlayMode,
     item_started_at: Instant,
+    solved_rt_ms: Option<u64>,
     cached_diff: Option<(String, usize, VisualComparison)>,
     recorded_for_current: bool,
 }
@@ -90,6 +91,7 @@ impl Default for LearnState {
             hints_shown: 0,
             overlay: OverlayMode::None,
             item_started_at: Instant::now(),
+            solved_rt_ms: None,
             cached_diff: None,
             recorded_for_current: false,
         }
@@ -382,6 +384,7 @@ impl AppState {
         self.learn.hints_shown = 0;
         self.learn.overlay = OverlayMode::None;
         self.learn.item_started_at = Instant::now();
+        self.learn.solved_rt_ms = None;
         self.learn.cached_diff = None;
         self.learn.recorded_for_current = false;
     }
@@ -414,6 +417,7 @@ impl AppState {
                 self.learn.hints_shown as u32,
             );
             self.learn.recorded_for_current = true;
+            self.learn.solved_rt_ms = Some(elapsed_ms);
             self.refresh_analytics();
         }
 
@@ -1460,6 +1464,7 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
             &s.textures,
             item,
             s.learn.selected_choice,
+            s.learn.solved_rt_ms,
             diff_ref,
             k,
         ));
@@ -1865,6 +1870,9 @@ fn view_test_running(s: &AppState, active: &ActiveTest, k: &Kit) -> El {
     let total = active.item_indices.len();
     let cur = active.current_idx;
     let item = &s.items[active.item_indices[cur]];
+    let item_rt_secs = (active.item_elapsed_ms[cur]
+        + active.item_entered_at.elapsed().as_millis() as u64)
+        / 1000;
 
     let mut submit_controls = row().gap(8.0).center_y();
     if active.confirm_submit {
@@ -1949,6 +1957,22 @@ fn view_test_running(s: &AppState, active: &ActiveTest, k: &Kit) -> El {
             row()
                 .gap(12.0)
                 .center_y()
+                .child(
+                    el().px(9.0)
+                        .py(4.0)
+                        .radius(6.0)
+                        .fill(k.c.layer_02)
+                        .border(1.0, k.c.border_muted)
+                        .child(
+                            text(format!(
+                                "Item RT: {:02}:{:02}",
+                                item_rt_secs / 60,
+                                item_rt_secs % 60
+                            ))
+                            .font(font_medium(12.5))
+                            .color(k.c.text_muted),
+                        ),
+                )
                 .child(
                     row()
                         .gap(6.0)
@@ -2126,6 +2150,27 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
     let pct = fin.correct_count as f32 / total as f32 * 100.0;
     let elapsed_s = fin.total_elapsed_ms as f64 / 1000.0;
     let avg_s = elapsed_s / total as f64;
+    let mut solved_rts: Vec<u64> = fin
+        .item_elapsed_ms
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| fin.answers[*i].is_some())
+        .map(|(_, &ms)| ms)
+        .collect();
+    if solved_rts.is_empty() {
+        solved_rts = fin.item_elapsed_ms.clone();
+    }
+    solved_rts.sort_unstable();
+    let median_s = if solved_rts.is_empty() {
+        0.0
+    } else {
+        let mid = solved_rts.len() / 2;
+        if solved_rts.len() % 2 == 1 {
+            solved_rts[mid] as f64 / 1000.0
+        } else {
+            (solved_rts[mid - 1] + solved_rts[mid]) as f64 / 2000.0
+        }
+    };
 
     let mut by_rule: HashMap<String, (usize, usize, u64)> = HashMap::new();
     for (i, &item_idx) in fin.item_indices.iter().enumerate() {
@@ -2305,7 +2350,7 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
                     card_frame(k)
                         .grow(1.0)
                         .child(
-                            text("PACING")
+                            text("PACING & RT")
                                 .font(font_semibold(11.0))
                                 .color(k.c.text_faint),
                         )
@@ -2320,7 +2365,7 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
                             .color(k.c.text_base),
                         )
                         .child(
-                            text(format!("Avg {:.1}s / item", avg_s))
+                            text(format!("Avg RT: {:.1}s  |  Median RT: {:.1}s", avg_s, median_s))
                                 .font(font_regular(12.0))
                                 .color(k.c.text_muted),
                         ),
@@ -2384,7 +2429,7 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
                     .gap(10.0)
                     .child(
                         text(format!(
-                            "Q{} · {} ({:.1}s)",
+                            "Q{} · {} · Your RT: {:.1}s",
                             fin.review_idx + 1,
                             item.display_code,
                             fin.item_elapsed_ms[fin.review_idx] as f64 / 1000.0
@@ -2408,7 +2453,14 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(explanation_panel_view(&s.textures, item, sel, diff_ref, k)),
+                    .child(explanation_panel_view(
+                        &s.textures,
+                        item,
+                        sel,
+                        Some(fin.item_elapsed_ms[fin.review_idx]),
+                        diff_ref,
+                        k,
+                    )),
             );
         root = root.child(review_split);
     }
