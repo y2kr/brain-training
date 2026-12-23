@@ -24,6 +24,8 @@ fn main() {
         eprintln!("{}", msg);
     }));
 
+    rune::set_app_id("brain-training");
+
     let spec = AppSpec {
         min_size: Some((960.0, 660.0)),
         poll: Some(poll_app),
