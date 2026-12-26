@@ -1605,8 +1605,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d425caf1df73233f29fd8a5c3e5edbc30d2d4307870f802d18f00d83dc5141a6"
 dependencies = [
  "bitflags",
+ "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-io-surface",
+ "objc2-metal",
 ]
 
 [[package]]
@@ -1660,6 +1663,7 @@ dependencies = [
  "bitflags",
  "objc2",
  "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation",
  "objc2-metal",
 ]
@@ -2194,6 +2198,7 @@ dependencies = [
  "rune-edit",
  "rune-gpu",
  "rune-image",
+ "rune-media",
  "rune-motion",
  "rune-paint",
  "rune-present",
@@ -2271,7 +2276,14 @@ dependencies = [
  "bitflags",
  "bytemuck",
  "js-sys",
+ "libc",
+ "naga",
  "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-metal",
+ "objc2-quartz-core",
  "procwatch",
  "raw-window-handle",
  "rune-core",
@@ -2281,6 +2293,7 @@ dependencies = [
  "wayland-protocols",
  "web-sys",
  "wgpu",
+ "wgpu-naga-bridge",
  "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
@@ -2337,6 +2350,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-media"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=59107d99d40c59ebcaa5159d7ff6b11b59f6dcff#59107d99d40c59ebcaa5159d7ff6b11b59f6dcff"
+dependencies = [
+ "ash",
+ "block2",
+ "bytemuck",
+ "libc",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-video",
+ "objc2-foundation",
+ "objc2-io-surface",
+ "objc2-metal",
+ "rune-core",
+ "rune-gpu",
+ "rune-image",
+ "rune-staging",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rune-motion"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=59107d99d40c59ebcaa5159d7ff6b11b59f6dcff#59107d99d40c59ebcaa5159d7ff6b11b59f6dcff"
@@ -2384,6 +2422,7 @@ dependencies = [
  "rune-core",
  "rune-gpu",
  "rune-image",
+ "rune-media",
  "rune-motion",
  "rune-paint",
  "rune-present",
@@ -3398,11 +3437,21 @@ dependencies = [
  "rustc-hash 1.1.0",
  "smallvec",
  "thiserror 2.0.21",
+ "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-naga-bridge",
  "wgpu-types",
+]
+
+[[package]]
+name = "wgpu-core-deps-apple"
+version = "30.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d3f2f24aee039ffe9ef527300daf6b7428c58edeefdaa1700f4fa0fd754df16"
+dependencies = [
+ "wgpu-hal",
 ]
 
 [[package]]
@@ -3433,6 +3482,7 @@ dependencies = [
  "ash",
  "bit-set",
  "bitflags",
+ "block2",
  "bytemuck",
  "cfg-if",
  "glow",
@@ -3448,6 +3498,11 @@ dependencies = [
  "naga-types",
  "ndk-sys",
  "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-metal",
+ "objc2-quartz-core",
  "once_cell",
  "ordered-float",
  "parking_lot",

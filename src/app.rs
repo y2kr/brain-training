@@ -167,6 +167,7 @@ impl Default for TestState {
 pub struct AppState {
     tab: ActiveTab,
     dark_mode: bool,
+    color_scheme_synced: bool,
     app_icon_id: String,
     banks: Vec<BankInfo>,
     items: Vec<MatrixItem>,
@@ -210,6 +211,7 @@ impl AppState {
                 ActiveTab::Learn
             },
             dark_mode,
+            color_scheme_synced: false,
             app_icon_id,
             banks,
             items,
@@ -826,6 +828,15 @@ impl AppState {
 pub fn poll_app(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
 
+    if !s.color_scheme_synced {
+        s.color_scheme_synced = true;
+        tx.set_color_scheme(if s.dark_mode {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        });
+    }
+
     let mut finished_dl = false;
     if let Some(rx) = &s.download_rx {
         while let Ok(msg) = rx.try_recv() {
@@ -1100,16 +1111,20 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .build(&k),
         );
 
+    let insets = cx.chrome_insets();
     let top_bar = row()
         .w_full()
         .px(16.0)
-        .py(10.0)
+        .pl(16.0 + insets.leading)
+        .pt(10.0 + insets.top)
+        .pb(10.0)
         .justify_between()
         .center_y()
         .fill(k.c.layer_01)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+        .window_drag()
         .child(row().gap(18.0).center_y().child(brand).child(tabs))
-        .child(right_controls);
+        .child(right_controls.mr(insets.trailing));
 
     let body = match s.tab {
         ActiveTab::Learn => view_learn(s, &k),

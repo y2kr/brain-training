@@ -8,7 +8,7 @@ mod ui_widgets;
 mod visual_diff;
 
 use app::{handle_key, poll_app, view, AppState};
-use rune::{App, AppSpec};
+use rune::{App, AppSpec, Titlebar};
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
@@ -37,5 +37,8 @@ fn main() {
         )
     };
 
-    App::new(spec).on_key_capture(handle_key).run();
+    App::new(spec)
+        .titlebar(Titlebar::new(48.0))
+        .on_key_capture(handle_key)
+        .run();
 }

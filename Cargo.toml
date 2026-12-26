@@ -13,13 +13,20 @@ dirs = "5.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "59107d99d40c59ebcaa5159d7ff6b11b59f6dcff", default-features = false, features = ["cpu-boot", "embedded-fonts", "json", "png", "svg", "svg-raster", "tooling", "x11"] }
+rfd = { version = "0.15", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "59107d99d40c59ebcaa5159d7ff6b11b59f6dcff", default-features = false, features = ["cpu-boot", "embedded-fonts", "json", "png", "svg", "svg-raster", "tooling"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "59107d99d40c59ebcaa5159d7ff6b11b59f6dcff", default-features = false, features = ["chart"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "59107d99d40c59ebcaa5159d7ff6b11b59f6dcff", default-features = false, features = ["x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "59107d99d40c59ebcaa5159d7ff6b11b59f6dcff", default-features = false, features = ["metal-backend", "macos-standard-menus", "wgpu-metal-fallback"] }
 
 [patch.crates-io]
 wgpu = { git = "https://github.com/anomalyco/rune", rev = "59107d99d40c59ebcaa5159d7ff6b11b59f6dcff" }
