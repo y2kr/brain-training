@@ -1,55 +1,46 @@
-![Brain Training](assets/screenshot.png)
+# Brain Training
 
-A native cross-platform (macOS & Linux) Rust desktop cognitive trainer built with Rune using peer-reviewed, open-science human-normed datasets and validated reasoning paradigms.
+A desktop app for Mac and Linux filled with fun, genuinely thought-provoking puzzles backed by real cognitive science. Instead of repetitive minigames, every puzzle comes from published research in reasoning, insight, logic, and spatial thinking — paired with hints and clear visual explanations that show *why* the answer works.
 
-## Cognitive Domains & Open-Science Banks
+![Learn Mode with Visual Explanations](assets/screenshot.png)
 
-**Instant-ready built-in banks (work immediately after cloning):**
-- **Compound Remote Associates (RAT-144)** — Bowden & Jung-Beeman (2003) 144 normed 3-word English insight problems with progressive hints and compound-word breakdowns.
-- **CCOBRA 64 Canonical Syllogisms** — Khemlani & Johnson-Laird (2012) / Ragni (2016) empirical human norms across all 64 Aristotelian forms with visual Euler/Venn diagrams.
-- **Rationality, CRT & Bayesian Traps** — Cognitive Reflection Test (CRT / CRT-2 / Toplak), Berlin Numeracy, Wason Selection, Monty Hall, Simpson's Paradox, and Bayesian base-rate problems with visual natural-frequency trees.
-- **Wason 2-4-6 Scientific Discovery Lab** — Interactive hypothesis-testing lab with free triple probing, confirmation vs. falsification tracking, and diagnostic edge-case verification.
-- **Tower of London** — Shallice (1982) / Krikorian (1994) 12 normed 3-ball planning puzzles plus 4-ball BFS-optimal procedural levels with shortest-path replay.
+## What You Can Play
 
-**1-click downloadable open-science banks (via Banks tab → "Download All Missing Banks"):**
-- **ARC-AGI Grid Induction** (`fchollet/ARC-AGI`, ~1.5 MB) — Interactive 10-color grid painter with resize, copy-input, undo, and cell-by-cell solution diff.
-- **3D Mental Rotation** (Ganis & Kievit, 2015, ~30 MB) — 384 normed 3D Shepard-Metzler block pairs across 0°/50°/100°/150° disparities with N=54 RT & accuracy norms.
-- **Sandia Progressive Matrices** (Matzen et al., 2010, ~11.5 MB) — 800+ Raven-like 3×3 matrices.
-- **MaRs-IB** (Chierchia et al., 2019, ~15 MB) — 240 normed matrices across 3 parallel test forms.
-- Plus local **ICAR / custom pack** `.zip` or folder import.
+Over 250 puzzles are ready the moment you open the app, with thousands more available in one click:
 
-## Features
+- **Word Connections (Remote Associates)** — Given three seemingly unrelated words (like *cottage*, *swiss*, and *cake*), find the single word that links them all (*cheese*). Designed for satisfying "aha!" moments.
+- **Logic & Probability Traps** — Classic brain teasers, syllogisms, and real-world probability puzzles that catch everyday mental shortcuts, explained with visual diagrams and easy-to-read number trees.
+- **Visual Pattern Puzzles (Matrices & Grid Rules)** — Classic visual pattern grids (Sandia & MaRs-IB) plus interactive **ARC-AGI** puzzles where you paint the answer grid yourself to crack the hidden rule.
+- **3D Mental Rotation** — Decide whether two rotated 3D block sculptures are the same object or mirror opposites, benchmarked against real human speed and accuracy.
+- **Scientific Rule Discovery & Planning** — Probe hidden number rules by running your own mini-experiments (Wason 2-4-6), and solve colorful peg-and-ball planning puzzles (Tower of London) in the fewest possible moves.
 
-- **Daily Brain Mix** — 1-click cross-domain workout rotating across installed domains.
-- **Adaptive Flow Zone** — Dynamically targets the ~70–80% success zone from rolling performance.
-- **Timed Batteries** — Cognitive Decathlon (mixed), Rationality & Logic Battery, RAT Insight Challenge, 3D Spatial Rotation Sprint, APM-Style Matrix Exam, MaRs-IB Sprint, and Custom Exams.
-- **Cross-Domain SQLite Analytics** — Per-domain and per-skill accuracy, response time vs. human norms, and weakest-skill drill launchers.
+![Interactive Tower of London Planning Board](assets/screenshot_planning.png)
 
-## Building & Running
+## Why It's Fun to Use
 
-Requires Rust (stable, edition 2024). Platform backends are selected automatically via `Cargo.toml` target dependencies:
-- **macOS:** Native Apple Metal backend (`metal-backend` + `wgpu-metal-fallback`), standard macOS menus (`macos-standard-menus`), integrated titlebar traffic-light insets, and AppKit file dialogs.
-- **Linux:** X11/Wayland backend (`x11`) and `xdg-portal` file dialogs.
+- **Daily Brain Mix** — One click gives you a fresh 12-puzzle workout rotating across different styles of thinking so practice never feels repetitive.
+- **Smart Difficulty ("Flow Zone")** — Automatically adjusts to keep puzzles right in that sweet spot: challenging enough to make you think, never frustratingly out of reach.
+- **Learn at Your Own Pace** — Untimed practice with progressive hints, retry support, and visual breakdowns after every answer.
+- **Timed Challenges & Progress** — Take quick mixed sprints or focused challenges, and see where you're strongest (and what to practice next) in **Analytics**.
+
+![Timed Challenges](assets/screenshot_test.png)
+
+## Getting Started
+
+Works on **macOS** and **Linux** (requires [Rust](https://rustup.rs/) installed):
 
 ```bash
 cargo run --release
 ```
 
-### macOS `.app` Bundle
-
-To package a standalone `dist/Brain Training.app` bundle (with `.icns` icon and `Info.plist`):
+On **macOS**, you can also create a standalone clickable app (`dist/Brain Training.app`):
 
 ```bash
 ./scripts/bundle-macos.sh
 ```
 
-Options:
-- `--icon <id>` — pick an icon from `assets/icons/` (default: `brain_6_mono`)
-- `--install` — copy `Brain Training.app` into `/Applications`
-- `--skip-build` — reuse an existing `target/release/matrix_test` binary
+*(Add `--install` to copy it straight into your Applications folder.)*
 
-### Data Location
+### Unlocking Extra Puzzle Packs
 
-Downloaded question banks and SQLite progress (`progress.db`) are stored in the OS standard local data directory (existing `matrix_test/` data is automatically migrated on first launch):
-- **macOS:** `~/Library/Application Support/brain_training/`
-- **Linux:** `~/.local/share/brain_training/`
+Word connections, logic puzzles, probability traps, rule discovery, and planning boards work immediately. To add the visual image packs (ARC-AGI, 3D Mental Rotation, Sandia, and MaRs-IB), open the **Banks** tab inside the app and click **Download All Missing Banks**.
