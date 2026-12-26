@@ -1,9 +1,11 @@
+use crate::domain_widgets::{arc_grid_readonly, bayes_tree_view, euler_diagram_view};
 use crate::icons;
-use crate::model::MatrixItem;
+use crate::model::{ChoiceSource, QuestionItem, QuestionPayload};
 use crate::textures::TextureCache;
 use crate::visual_diff::VisualComparison;
-use rune::{Color, Cursor, El, Icon, SurfaceFit, TextStyle, col, el, icon, row, text};
+use rune::{col, el, icon, row, text, Color, Cursor, El, Icon, SurfaceFit, TextStyle};
 use rune_kit::Kit;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayMode {
@@ -49,7 +51,7 @@ impl OverlayMode {
         }
     }
 
-    pub fn suggested_for(item: &MatrixItem) -> OverlayMode {
+    pub fn suggested_for(item: &QuestionItem) -> OverlayMode {
         for tag in &item.rule_tags {
             if tag.contains("Main Diagonal") {
                 return OverlayMode::MainDiagonal;
@@ -89,7 +91,7 @@ pub fn font_bold(size: f32) -> TextStyle {
 
 pub fn matrix_view(
     textures: &TextureCache,
-    item: &MatrixItem,
+    matrix_image: &Path,
     side: f32,
     overlay: OverlayMode,
     k: &Kit,
@@ -98,7 +100,7 @@ pub fn matrix_view(
     let ch = side / 3.0;
 
     let mut stage = el().size(side, side).radius(6.0);
-    if let Some(px) = textures.get_matrix_pixels(&item.matrix_image) {
+    if let Some(px) = textures.get_matrix_pixels(matrix_image) {
         stage = stage.child(
             el().size(side, side)
                 .absolute(0.0, 0.0)
@@ -277,9 +279,12 @@ pub fn matrix_view(
         .child(stage)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn choice_grid_view<S: 'static>(
     textures: &TextureCache,
-    item: &MatrixItem,
+    item_id: &str,
+    choices: &[ChoiceSource],
+    correct_index: usize,
     selected: Option<usize>,
     reveal: bool,
     disabled: bool,
@@ -288,17 +293,17 @@ pub fn choice_grid_view<S: 'static>(
 ) -> El {
     let mut grid = col().gap(10.0);
     let cols = 4usize;
-    let rows_needed = item.choices.len().div_ceil(cols);
+    let rows_needed = choices.len().div_ceil(cols);
 
     for r in 0..rows_needed {
         let mut r_el = row().gap(10.0);
         for c in 0..cols {
             let idx = r * cols + c;
-            if idx >= item.choices.len() {
+            if idx >= choices.len() {
                 break;
             }
             let is_selected = selected == Some(idx);
-            let is_correct = idx == item.correct_index;
+            let is_correct = idx == correct_index;
 
             let (border_color, border_w, badge_bg) = if reveal {
                 if is_correct {
@@ -347,12 +352,12 @@ pub fn choice_grid_view<S: 'static>(
             }
 
             let mut tile_img = el().size(tile_size, tile_size).radius(4.0);
-            if let Some(px) = textures.get_choice_pixels(&item.id, idx, &item.choices[idx]) {
+            if let Some(px) = textures.get_choice_pixels(item_id, idx, &choices[idx]) {
                 tile_img = tile_img.pixels_fit(&px, SurfaceFit::Fit);
             }
 
             let mut card = col()
-                .key(format!("choice-{}-{}", item.id, idx))
+                .key(format!("choice-{}-{}", item_id, idx))
                 .padding(6.0)
                 .gap(4.0)
                 .radius(10.0)
@@ -376,46 +381,71 @@ pub fn choice_grid_view<S: 'static>(
     grid
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn explanation_panel_view(
     textures: &TextureCache,
-    item: &MatrixItem,
+    item: &QuestionItem,
     selected_idx: Option<usize>,
+    solved_correct: Option<bool>,
     user_rt_ms: Option<u64>,
     visual_diff: Option<&VisualComparison>,
+    user_arc_grid: Option<&[Vec<u8>]>,
     k: &Kit,
 ) -> El {
     let mut root = col().w_full().gap(10.0);
 
-    let is_correct = selected_idx == Some(item.correct_index);
-    let (banner_bg, banner_border, banner_fg, banner_icon, banner_title) = match selected_idx {
-        Some(sel) if sel == item.correct_index => (
+    let outcome_correct = match solved_correct {
+        Some(v) => Some(v),
+        None => match (selected_idx, item.correct_choice_index()) {
+            (Some(sel), Some(cor)) => Some(sel == cor),
+            _ => None,
+        },
+    };
+
+    let (banner_bg, banner_border, banner_fg, banner_icon, banner_title) = match outcome_correct {
+        Some(true) => (
             k.c.success.bg,
             k.c.success.border,
             k.c.success.fg,
             &icons::CHECK,
-            format!("Correct! Choice #{} satisfies every active rule.", sel + 1),
+            "Correct! Great reasoning.".to_string(),
         ),
-        Some(sel) => (
-            k.c.danger.bg,
-            k.c.danger.border,
-            k.c.danger.fg,
-            &icons::X_MARK,
-            format!(
-                "Incorrect — You picked #{}, correct answer is #{}.",
-                sel + 1,
-                item.correct_index + 1
-            ),
-        ),
-        None => (
-            k.c.info.bg,
-            k.c.info.border,
-            k.c.info.fg,
-            &icons::EYE,
-            format!("Solution Revealed — Correct Answer is #{}.", item.correct_index + 1),
-        ),
+        Some(false) => {
+            let msg = match (selected_idx, item.correct_choice_index()) {
+                (Some(sel), Some(cor)) => format!(
+                    "Incorrect — You picked #{}, correct answer is #{}.",
+                    sel + 1,
+                    cor + 1
+                ),
+                _ => "Not quite — inspect the exact solution and breakdown below.".to_string(),
+            };
+            (
+                k.c.danger.bg,
+                k.c.danger.border,
+                k.c.danger.fg,
+                &icons::X_MARK,
+                msg,
+            )
+        }
+        None => {
+            let msg = match item.correct_choice_index() {
+                Some(cor) => format!("Solution Revealed — Correct Answer is #{}.", cor + 1),
+                None => "Solution Revealed — Inspect the full breakdown below.".to_string(),
+            };
+            (
+                k.c.info.bg,
+                k.c.info.border,
+                k.c.info.fg,
+                &icons::EYE,
+                msg,
+            )
+        }
     };
 
-    let mut meta_parts = vec![format!("Category: {}", item.rule_category)];
+    let mut meta_parts = vec![
+        format!("Domain: {}", item.domain.label()),
+        format!("Category: {}", item.rule_category),
+    ];
     if let Some(ms) = user_rt_ms {
         let user_s = ms as f64 / 1000.0;
         let delta_s = item
@@ -437,9 +467,6 @@ pub fn explanation_panel_view(
             .map(|ms| format!(" | {:.1}s median RT", ms / 1000.0))
             .unwrap_or_default();
         meta_parts.push(format!("Human Norm: {:.0}%{}", acc * 100.0, rt_s));
-    }
-    if let Some(d) = item.dimensionality {
-        meta_parts.push(format!("Complexity: {}D", d));
     }
 
     let banner = col()
@@ -470,111 +497,256 @@ pub fn explanation_panel_view(
         );
     root = root.child(banner);
 
-    if let Some(sel) = selected_idx {
-        if !is_correct && sel < item.choices.len() {
-            let mut cmp = col()
-                .w_full()
-                .padding(12.0)
-                .gap(8.0)
-                .radius(10.0)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_base)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(icon(&icons::LAYERS, 15.0).color(k.c.icon_accent))
+    match &item.payload {
+        QuestionPayload::Matrix {
+            choices,
+            correct_index,
+            ..
+        } => {
+            if let Some(sel) = selected_idx {
+                if sel != *correct_index && sel < choices.len() {
+                    let mut cmp = col()
+                        .w_full()
+                        .padding(12.0)
+                        .gap(8.0)
+                        .radius(10.0)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_base)
                         .child(
-                            text("Why Your Choice Differed (Side-by-Side)")
-                                .font(font_semibold(14.0))
-                                .color(k.c.text_base),
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(icon(&icons::LAYERS, 15.0).color(k.c.icon_accent))
+                                .child(
+                                    text("Why Your Choice Differed (Side-by-Side)")
+                                        .font(font_semibold(14.0))
+                                        .color(k.c.text_base),
+                                ),
+                        );
+
+                    let mut thumbs = row().gap(18.0).center_y();
+                    let sel_box = col()
+                        .gap(4.0)
+                        .child(
+                            text(format!("Your Pick (#{})", sel + 1))
+                                .font(font_semibold(12.5))
+                                .color(k.c.danger.fg),
+                        )
+                        .child({
+                            let mut tile = el()
+                                .padding(6.0)
+                                .radius(8.0)
+                                .fill(Color::WHITE)
+                                .border(2.0, Color::srgb(0xdc2626));
+                            if let Some(px) =
+                                textures.get_choice_pixels(&item.id, sel, &choices[sel])
+                            {
+                                tile = tile
+                                    .child(el().size(92.0, 92.0).pixels_fit(&px, SurfaceFit::Fit));
+                            }
+                            tile
+                        });
+
+                    let cor_box = col()
+                        .gap(4.0)
+                        .child(
+                            text(format!("Correct Answer (#{})", correct_index + 1))
+                                .font(font_semibold(12.5))
+                                .color(k.c.success.fg),
+                        )
+                        .child({
+                            let mut tile = el()
+                                .padding(6.0)
+                                .radius(8.0)
+                                .fill(Color::WHITE)
+                                .border(2.0, Color::srgb(0x16a34a));
+                            if let Some(px) = textures.get_choice_pixels(
+                                &item.id,
+                                *correct_index,
+                                &choices[*correct_index],
+                            ) {
+                                tile = tile
+                                    .child(el().size(92.0, 92.0).pixels_fit(&px, SurfaceFit::Fit));
+                            }
+                            tile
+                        });
+
+                    thumbs = thumbs.child(sel_box).child(cor_box);
+                    cmp = cmp.child(thumbs);
+
+                    if let Some(diff) = visual_diff {
+                        if !diff.matched_dimensions.is_empty() {
+                            cmp = cmp.child(
+                                text(format!("Matched: {}", diff.matched_dimensions.join(", ")))
+                                    .font(font_medium(12.5))
+                                    .color(k.c.success.fg)
+                                    .wrap(),
+                            );
+                        }
+                        if !diff.differed_dimensions.is_empty() {
+                            cmp = cmp.child(
+                                text(format!("Diverged: {}", diff.differed_dimensions.join(", ")))
+                                    .font(font_semibold(12.5))
+                                    .color(k.c.danger.fg)
+                                    .wrap(),
+                            );
+                        }
+                        for b in &diff.detail_bullets {
+                            cmp = cmp.child(
+                                text(format!("- {}", b))
+                                    .font(font_regular(12.5))
+                                    .color(k.c.text_base)
+                                    .wrap(),
+                            );
+                        }
+                    }
+
+                    if let Some(Some(dnote)) = item.explanation.distractor_notes.get(sel) {
+                        cmp = cmp.child(
+                            text(format!("Dataset note: {}", dnote))
+                                .font(font_regular(12.0))
+                                .color(k.c.text_muted)
+                                .wrap(),
+                        );
+                    }
+
+                    root = root.child(cmp);
+                }
+            }
+        }
+        QuestionPayload::TextChoice {
+            euler,
+            bayes,
+            intuitive_trap_index,
+            trap_label,
+            ..
+        } => {
+            if let (Some(sel), Some(trap_idx), Some(label)) =
+                (selected_idx, intuitive_trap_index, trap_label)
+            {
+                if sel == *trap_idx {
+                    root = root.child(
+                        col()
+                            .w_full()
+                            .padding(12.0)
+                            .gap(6.0)
+                            .radius(10.0)
+                            .fill(k.c.warning.bg)
+                            .border(1.2, k.c.warning.border)
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(icon(&icons::ZAP, 15.0).color(k.c.warning.fg))
+                                    .child(
+                                        text("Cognitive Trap Triggered!")
+                                            .font(font_semibold(13.5))
+                                            .color(k.c.warning.fg),
+                                    ),
+                            )
+                            .child(
+                                text(label.clone())
+                                    .font(font_regular(12.5))
+                                    .color(k.c.text_base)
+                                    .wrap(),
+                            ),
+                    );
+                }
+            }
+            if let Some(diag) = euler {
+                root = root.child(euler_diagram_view(diag, k));
+            }
+            if let Some(tree) = bayes {
+                root = root.child(bayes_tree_view(tree, k));
+            }
+        }
+        QuestionPayload::WordInsight {
+            accepted_answers,
+            compounds,
+            ..
+        } => {
+            let answer_upper = accepted_answers
+                .first()
+                .map(|s| s.to_uppercase())
+                .unwrap_or_default();
+            let mut pills = row().gap(8.0).flex_wrap();
+            for c in compounds {
+                pills = pills.child(
+                    el().px(10.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .fill(k.c.success.bg)
+                        .border(1.0, k.c.success.border)
+                        .child(
+                            text(c.clone())
+                                .font(font_semibold(13.0))
+                                .color(k.c.success.fg),
                         ),
                 );
-
-            let mut thumbs = row().gap(18.0).center_y();
-            let sel_box = col()
-                .gap(4.0)
-                .child(
-                    text(format!("Your Pick (#{})", sel + 1))
-                        .font(font_semibold(12.5))
-                        .color(k.c.danger.fg),
-                )
-                .child({
-                    let mut tile = el()
-                        .padding(6.0)
-                        .radius(8.0)
-                        .fill(Color::WHITE)
-                        .border(2.0, Color::srgb(0xdc2626));
-                    if let Some(px) = textures.get_choice_pixels(&item.id, sel, &item.choices[sel]) {
-                        tile = tile.child(el().size(92.0, 92.0).pixels_fit(&px, SurfaceFit::Fit));
-                    }
-                    tile
-                });
-
-            let cor_box = col()
-                .gap(4.0)
-                .child(
-                    text(format!("Correct Answer (#{})", item.correct_index + 1))
-                        .font(font_semibold(12.5))
-                        .color(k.c.success.fg),
-                )
-                .child({
-                    let mut tile = el()
-                        .padding(6.0)
-                        .radius(8.0)
-                        .fill(Color::WHITE)
-                        .border(2.0, Color::srgb(0x16a34a));
-                    if let Some(px) = textures.get_choice_pixels(
-                        &item.id,
-                        item.correct_index,
-                        &item.choices[item.correct_index],
-                    ) {
-                        tile = tile.child(el().size(92.0, 92.0).pixels_fit(&px, SurfaceFit::Fit));
-                    }
-                    tile
-                });
-
-            thumbs = thumbs.child(sel_box).child(cor_box);
-            cmp = cmp.child(thumbs);
-
-            if let Some(diff) = visual_diff {
-                if !diff.matched_dimensions.is_empty() {
-                    cmp = cmp.child(
-                        text(format!("Matched: {}", diff.matched_dimensions.join(", ")))
-                            .font(font_medium(12.5))
-                            .color(k.c.success.fg)
-                            .wrap(),
-                    );
-                }
-                if !diff.differed_dimensions.is_empty() {
-                    cmp = cmp.child(
-                        text(format!("Diverged: {}", diff.differed_dimensions.join(", ")))
-                            .font(font_semibold(12.5))
-                            .color(k.c.danger.fg)
-                            .wrap(),
-                    );
-                }
-                for b in &diff.detail_bullets {
-                    cmp = cmp.child(
-                        text(format!("- {}", b))
-                            .font(font_regular(12.5))
-                            .color(k.c.text_base)
-                            .wrap(),
-                    );
-                }
             }
-
-            if let Some(Some(dnote)) = item.explanation.distractor_notes.get(sel) {
-                cmp = cmp.child(
-                    text(format!("Dataset note: {}", dnote))
-                        .font(font_regular(12.0))
-                        .color(k.c.text_muted)
-                        .wrap(),
+            root = root.child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(8.0)
+                    .radius(10.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_base)
+                    .child(
+                        text(format!("Aha! Linking Word: {}", answer_upper))
+                            .font(font_bold(15.0))
+                            .color(k.c.text_base),
+                    )
+                    .child(pills),
+            );
+        }
+        QuestionPayload::ArcGrid {
+            expected_output, ..
+        } => {
+            let mut side_by_side = row().gap(16.0).flex_wrap().center_y();
+            if let Some(ug) = user_arc_grid {
+                side_by_side = side_by_side.child(
+                    col()
+                        .gap(6.0)
+                        .child(
+                            text("Your Painted Grid (red border = mismatch)")
+                                .font(font_semibold(12.5))
+                                .color(k.c.text_muted),
+                        )
+                        .child(arc_grid_readonly(ug, Some(expected_output), 165.0, k)),
                 );
             }
-
-            root = root.child(cmp);
+            side_by_side = side_by_side.child(
+                col()
+                    .gap(6.0)
+                    .child(
+                        text(format!(
+                            "Expected Target ({}×{})",
+                            expected_output.len(),
+                            expected_output.first().map(|r| r.len()).unwrap_or(0)
+                        ))
+                        .font(font_semibold(12.5))
+                        .color(k.c.success.fg),
+                    )
+                    .child(arc_grid_readonly(expected_output, None, 165.0, k)),
+            );
+            root = root.child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(8.0)
+                    .radius(10.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_base)
+                    .child(
+                        text("ARC-AGI Solution Comparison")
+                            .font(font_semibold(14.0))
+                            .color(k.c.text_base),
+                    )
+                    .child(side_by_side),
+            );
         }
+        _ => {}
     }
 
     let mut breakdown = col()
@@ -590,7 +762,7 @@ pub fn explanation_panel_view(
                 .center_y()
                 .child(icon(&icons::BOOK, 15.0).color(k.c.icon_accent))
                 .child(
-                    text("Rule Breakdown")
+                    text("Rule & Mental-Model Breakdown")
                         .font(font_semibold(14.0))
                         .color(k.c.text_base),
                 ),
@@ -629,7 +801,7 @@ pub fn explanation_panel_view(
     breakdown = breakdown
         .child(tag_row)
         .child(
-            text(format!("Exam Tip: {}", item.explanation.study_tip))
+            text(format!("Strategy Tip: {}", item.explanation.study_tip))
                 .font(font_medium(12.5))
                 .color(k.c.text_accent)
                 .wrap(),

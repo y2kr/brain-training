@@ -1,6 +1,13 @@
 use crate::banks::{self, DownloadProgress, CUSTOM_MANIFEST_EXAMPLE};
+use crate::domain_widgets::{
+    arc_painter_view, mental_rotation_view, text_choice_view, tol_view, wason_lab_view,
+    word_insight_view,
+};
 use crate::icons::{self, APP_ICON_CHOICES};
-use crate::model::{BankInfo, DifficultyTier, MatrixItem, RuleStats, TestSessionRecord};
+use crate::model::{
+    BankInfo, CognitiveDomain, DifficultyTier, DomainStats, QuestionItem, QuestionPayload,
+    RuleStats, TestSessionRecord,
+};
 use crate::storage::{OverallSummary, Storage};
 use crate::textures::TextureCache;
 use crate::ui_widgets::{
@@ -30,6 +37,8 @@ pub enum ActiveTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LearnQueueMode {
+    FlowZone,
+    DailyMix,
     Smart,
     EasyToHard,
     MissedOnly,
@@ -39,6 +48,8 @@ pub enum LearnQueueMode {
 impl LearnQueueMode {
     fn label(self) -> &'static str {
         match self {
+            LearnQueueMode::FlowZone => "Flow Zone",
+            LearnQueueMode::DailyMix => "Daily Mix",
             LearnQueueMode::Smart => "Smart Queue",
             LearnQueueMode::EasyToHard => "Easy to Hard",
             LearnQueueMode::MissedOnly => "Missed Only",
@@ -48,15 +59,18 @@ impl LearnQueueMode {
 
     fn next(self) -> Self {
         match self {
+            LearnQueueMode::FlowZone => LearnQueueMode::DailyMix,
+            LearnQueueMode::DailyMix => LearnQueueMode::Smart,
             LearnQueueMode::Smart => LearnQueueMode::EasyToHard,
             LearnQueueMode::EasyToHard => LearnQueueMode::MissedOnly,
             LearnQueueMode::MissedOnly => LearnQueueMode::Shuffled,
-            LearnQueueMode::Shuffled => LearnQueueMode::Smart,
+            LearnQueueMode::Shuffled => LearnQueueMode::FlowZone,
         }
     }
 }
 
 pub struct LearnState {
+    domain_filter: Option<CognitiveDomain>,
     bank_filter: String,
     rule_filter: String,
     diff_filter: Option<DifficultyTier>,
@@ -65,52 +79,94 @@ pub struct LearnState {
     queue: Vec<usize>,
     pos: usize,
     selected_choice: Option<usize>,
+    solved_correct: Option<bool>,
     revealed: bool,
-    retry_wrong_choice: Option<usize>,
+    retry_wrong_msg: Option<String>,
     hints_shown: usize,
     overlay: OverlayMode,
     item_started_at: Instant,
     solved_rt_ms: Option<u64>,
     cached_diff: Option<(String, usize, VisualComparison)>,
     recorded_for_current: bool,
+    word_edit: TextEdit,
+    arc_grid: Vec<Vec<u8>>,
+    arc_undo: Vec<Vec<Vec<u8>>>,
+    arc_color: u8,
+    wason_a: TextEdit,
+    wason_b: TextEdit,
+    wason_c: TextEdit,
+    wason_tested: Vec<([i32; 3], bool)>,
+    wason_err: Option<String>,
+    wason_commit_mode: bool,
+    wason_diag_preds: Vec<Option<bool>>,
+    wason_selected_rule: Option<usize>,
+    tol_pegs: [Vec<u8>; 3],
+    tol_undo: Vec<[Vec<u8>; 3]>,
+    tol_selected_peg: Option<usize>,
+    tol_moves: usize,
 }
 
 impl Default for LearnState {
     fn default() -> Self {
         Self {
+            domain_filter: None,
             bank_filter: "all".into(),
             rule_filter: "all".into(),
             diff_filter: None,
-            queue_mode: LearnQueueMode::Smart,
+            queue_mode: LearnQueueMode::FlowZone,
             instant_reveal_on_wrong: false,
             queue: Vec::new(),
             pos: 0,
             selected_choice: None,
+            solved_correct: None,
             revealed: false,
-            retry_wrong_choice: None,
+            retry_wrong_msg: None,
             hints_shown: 0,
             overlay: OverlayMode::None,
             item_started_at: Instant::now(),
             solved_rt_ms: None,
             cached_diff: None,
             recorded_for_current: false,
+            word_edit: TextEdit::new(""),
+            arc_grid: Vec::new(),
+            arc_undo: Vec::new(),
+            arc_color: 1,
+            wason_a: TextEdit::new(""),
+            wason_b: TextEdit::new(""),
+            wason_c: TextEdit::new(""),
+            wason_tested: Vec::new(),
+            wason_err: None,
+            wason_commit_mode: false,
+            wason_diag_preds: Vec::new(),
+            wason_selected_rule: None,
+            tol_pegs: [Vec::new(), Vec::new(), Vec::new()],
+            tol_undo: Vec::new(),
+            tol_selected_peg: None,
+            tol_moves: 0,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestPreset {
+    CognitiveDecathlon,
     ApmStyle,
     MarsSprint,
+    SpatialSprint,
+    RatChallenge,
+    LogicBattery,
     QuickDiag,
     Custom,
 }
 
 pub struct ActiveTest {
     preset_name: String,
+    domain: String,
     bank_id: String,
     item_indices: Vec<usize>,
     answers: Vec<Option<usize>>,
+    text_answers: Vec<String>,
+    word_edit: TextEdit,
     flagged: Vec<bool>,
     item_elapsed_ms: Vec<u64>,
     current_idx: usize,
@@ -124,6 +180,8 @@ pub struct FinishedTest {
     preset_name: String,
     item_indices: Vec<usize>,
     answers: Vec<Option<usize>>,
+    text_answers: Vec<String>,
+    item_correct: Vec<bool>,
     item_elapsed_ms: Vec<u64>,
     total_elapsed_ms: u64,
     time_limit_secs: u64,
@@ -154,11 +212,11 @@ impl Default for TestState {
     fn default() -> Self {
         Self {
             phase: TestPhase::Setup,
-            selected_preset: TestPreset::ApmStyle,
+            selected_preset: TestPreset::CognitiveDecathlon,
             mars_form: "TF1".into(),
-            custom_bank: "sandia".into(),
-            custom_count: 20,
-            custom_minutes: 20,
+            custom_bank: "all".into(),
+            custom_count: 15,
+            custom_minutes: 15,
             custom_ordered: true,
         }
     }
@@ -170,12 +228,14 @@ pub struct AppState {
     color_scheme_synced: bool,
     app_icon_id: String,
     banks: Vec<BankInfo>,
-    items: Vec<MatrixItem>,
+    items: Vec<QuestionItem>,
     storage: Storage,
     textures: TextureCache,
     learn: LearnState,
     test: TestState,
+    analytics_domain: Option<CognitiveDomain>,
     overall_summary: OverallSummary,
+    domain_stats: Vec<DomainStats>,
     rule_stats: Vec<RuleStats>,
     test_sessions: Vec<TestSessionRecord>,
     missed_ids: HashSet<String>,
@@ -184,6 +244,17 @@ pub struct AppState {
     bank_status_msg: Option<(bool, String)>,
     import_path_edit: TextEdit,
     show_manifest_schema: bool,
+}
+
+fn domain_icon(d: CognitiveDomain) -> &'static Icon {
+    match d {
+        CognitiveDomain::Matrix => &icons::LAYERS,
+        CognitiveDomain::ArcAgi => &icons::GRID,
+        CognitiveDomain::MentalRotation => &icons::CUBE,
+        CognitiveDomain::WordInsight => &icons::TYPE_ICON,
+        CognitiveDomain::LogicBayes => &icons::SCALE,
+        CognitiveDomain::DiscoveryPlanning => &icons::FLASK,
+    }
 }
 
 impl AppState {
@@ -205,11 +276,7 @@ impl AppState {
 
         let (banks, items) = banks::load_all_banks();
         let mut app = Self {
-            tab: if items.is_empty() {
-                ActiveTab::Banks
-            } else {
-                ActiveTab::Learn
-            },
+            tab: ActiveTab::Learn,
             dark_mode,
             color_scheme_synced: false,
             app_icon_id,
@@ -222,7 +289,9 @@ impl AppState {
                 ..Default::default()
             },
             test: TestState::default(),
+            analytics_domain: None,
             overall_summary: OverallSummary::default(),
+            domain_stats: Vec::new(),
             rule_stats: Vec::new(),
             test_sessions: Vec::new(),
             missed_ids: HashSet::new(),
@@ -254,8 +323,10 @@ impl AppState {
     }
 
     fn refresh_analytics(&mut self) {
-        self.overall_summary = self.storage.get_overall_summary();
-        self.rule_stats = self.storage.get_rule_stats();
+        let dom = self.analytics_domain.map(|d| d.id());
+        self.overall_summary = self.storage.get_overall_summary(dom);
+        self.domain_stats = self.storage.get_domain_stats();
+        self.rule_stats = self.storage.get_rule_stats(dom);
         self.test_sessions = self.storage.get_test_sessions();
         self.missed_ids = self.storage.get_missed_item_ids();
         self.item_history = self.storage.get_item_history_map();
@@ -274,7 +345,10 @@ impl AppState {
         let mut set: Vec<String> = self
             .items
             .iter()
-            .filter(|it| self.learn.bank_filter == "all" || it.bank_id == self.learn.bank_filter)
+            .filter(|it| {
+                self.learn.domain_filter.is_none_or(|d| it.domain == d)
+                    && (self.learn.bank_filter == "all" || it.bank_id == self.learn.bank_filter)
+            })
             .map(|it| it.rule_category.clone())
             .collect();
         set.sort();
@@ -285,11 +359,40 @@ impl AppState {
     fn installed_bank_ids(&self) -> Vec<(String, String)> {
         let mut out = vec![("all".to_string(), "All Banks".to_string())];
         for b in &self.banks {
-            if b.installed {
+            if b.installed && self.learn.domain_filter.is_none_or(|d| b.domain == d) {
                 out.push((b.id.clone(), format!("{} ({})", b.short_name, b.item_count)));
             }
         }
         out
+    }
+
+    fn flow_target_difficulty(&self) -> f32 {
+        let dom = self.learn.domain_filter.map(|d| d.id());
+        let recent = self.storage.get_recent_accuracy(dom, 8);
+        match recent {
+            Some(acc) => {
+                if acc >= 0.85 {
+                    0.76
+                } else if acc >= 0.72 {
+                    0.56
+                } else if acc >= 0.50 {
+                    0.38
+                } else {
+                    0.22
+                }
+            }
+            None => 0.36,
+        }
+    }
+
+    fn start_daily_brain_mix(&mut self) {
+        self.learn.domain_filter = None;
+        self.learn.bank_filter = "all".into();
+        self.learn.rule_filter = "all".into();
+        self.learn.diff_filter = None;
+        self.learn.queue_mode = LearnQueueMode::DailyMix;
+        self.rebuild_learn_queue();
+        self.tab = ActiveTab::Learn;
     }
 
     fn rebuild_learn_queue(&mut self) {
@@ -304,6 +407,11 @@ impl AppState {
             .iter()
             .enumerate()
             .filter(|(_, it)| {
+                if let Some(df) = self.learn.domain_filter {
+                    if it.domain != df {
+                        return false;
+                    }
+                }
                 if self.learn.bank_filter != "all" && it.bank_id != self.learn.bank_filter {
                     return false;
                 }
@@ -326,6 +434,70 @@ impl AppState {
             .collect();
 
         match self.learn.queue_mode {
+            LearnQueueMode::DailyMix => {
+                let mut rng = thread_rng();
+                let target = self.flow_target_difficulty();
+                let mut buckets: HashMap<CognitiveDomain, Vec<usize>> = HashMap::new();
+                for idx in indices {
+                    buckets.entry(self.items[idx].domain).or_default().push(idx);
+                }
+                for list in buckets.values_mut() {
+                    list.shuffle(&mut rng);
+                    list.sort_by(|&a, &b| {
+                        let seen_a = self.item_history.contains_key(&self.items[a].id) as u8;
+                        let seen_b = self.item_history.contains_key(&self.items[b].id) as u8;
+                        let da = (self.items[a].difficulty - target).abs();
+                        let db = (self.items[b].difficulty - target).abs();
+                        seen_a
+                            .cmp(&seen_b)
+                            .then_with(|| da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal))
+                    });
+                }
+                let mut mix = Vec::new();
+                for round in 0..3 {
+                    for &dom in CognitiveDomain::all() {
+                        if let Some(list) = buckets.get(&dom) {
+                            if let Some(&idx) = list.get(round) {
+                                mix.push(idx);
+                            }
+                        }
+                    }
+                }
+                mix.truncate(12);
+                indices = mix;
+            }
+            LearnQueueMode::FlowZone => {
+                let target = self.flow_target_difficulty();
+                let mut rng = thread_rng();
+                indices.shuffle(&mut rng);
+                indices.sort_by(|&a, &b| {
+                    let ia = &self.items[a];
+                    let ib = &self.items[b];
+                    let ma = self.missed_ids.contains(&ia.id);
+                    let mb = self.missed_ids.contains(&ib.id);
+                    let seen_a = self.item_history.contains_key(&ia.id);
+                    let seen_b = self.item_history.contains_key(&ib.id);
+                    let prio_a = if ma {
+                        0
+                    } else if !seen_a {
+                        1
+                    } else {
+                        2
+                    };
+                    let prio_b = if mb {
+                        0
+                    } else if !seen_b {
+                        1
+                    } else {
+                        2
+                    };
+                    let dist_a = (ia.difficulty - target).abs();
+                    let dist_b = (ib.difficulty - target).abs();
+                    prio_a
+                        .cmp(&prio_b)
+                        .then_with(|| dist_a.partial_cmp(&dist_b).unwrap_or(std::cmp::Ordering::Equal))
+                });
+            }
             LearnQueueMode::EasyToHard | LearnQueueMode::MissedOnly => {
                 indices.sort_by(|&a, &b| {
                     self.items[a]
@@ -381,40 +553,74 @@ impl AppState {
 
     fn reset_learn_item_state(&mut self) {
         self.learn.selected_choice = None;
+        self.learn.solved_correct = None;
         self.learn.revealed = false;
-        self.learn.retry_wrong_choice = None;
+        self.learn.retry_wrong_msg = None;
         self.learn.hints_shown = 0;
         self.learn.overlay = OverlayMode::None;
         self.learn.item_started_at = Instant::now();
         self.learn.solved_rt_ms = None;
         self.learn.cached_diff = None;
         self.learn.recorded_for_current = false;
+        self.learn.word_edit = TextEdit::new("");
+        self.learn.arc_grid.clear();
+        self.learn.arc_undo.clear();
+        self.learn.arc_color = 1;
+        self.learn.wason_a = TextEdit::new("");
+        self.learn.wason_b = TextEdit::new("");
+        self.learn.wason_c = TextEdit::new("");
+        self.learn.wason_tested.clear();
+        self.learn.wason_err = None;
+        self.learn.wason_commit_mode = false;
+        self.learn.wason_diag_preds.clear();
+        self.learn.wason_selected_rule = None;
+        self.learn.tol_pegs = [Vec::new(), Vec::new(), Vec::new()];
+        self.learn.tol_undo.clear();
+        self.learn.tol_selected_peg = None;
+        self.learn.tol_moves = 0;
+
+        if let Some(item) = self.current_learn_item().cloned() {
+            match item.payload {
+                QuestionPayload::ArcGrid { test_input, .. } => {
+                    let h = test_input.len().clamp(1, 20);
+                    let w = test_input.first().map(|r| r.len()).unwrap_or(1).clamp(1, 20);
+                    self.learn.arc_grid = vec![vec![0u8; w]; h];
+                }
+                QuestionPayload::WasonDiscovery(spec) => {
+                    self.learn.wason_diag_preds = vec![None; spec.diagnostic_triples.len()];
+                }
+                QuestionPayload::TowerOfLondon(spec) => {
+                    self.learn.tol_pegs = spec.start;
+                }
+                _ => {}
+            }
+        }
     }
 
-    fn current_learn_item(&self) -> Option<&MatrixItem> {
+    fn current_learn_item(&self) -> Option<&QuestionItem> {
         let idx = *self.learn.queue.get(self.learn.pos)?;
         self.items.get(idx)
     }
 
-    fn handle_learn_choice(&mut self, choice_idx: usize) {
-        let Some(item) = self.current_learn_item().cloned() else {
-            return;
-        };
-        if self.learn.revealed || choice_idx >= item.choices.len() {
-            return;
-        }
-        let elapsed_ms = self.learn.item_started_at.elapsed().as_millis() as u64;
-        let is_correct = choice_idx == item.correct_index;
-
+    fn record_learn_result(
+        &mut self,
+        item: &QuestionItem,
+        selected_index: usize,
+        correct_index: usize,
+        is_correct: bool,
+    ) {
         if !self.learn.recorded_for_current {
+            let elapsed_ms = self.learn.item_started_at.elapsed().as_millis() as u64;
             let _ = self.storage.record_attempt(
                 &item.id,
+                item.domain.id(),
                 &item.bank_id,
                 &item.rule_category,
                 "learn",
                 None,
-                choice_idx,
-                item.correct_index,
+                selected_index,
+                correct_index,
+                is_correct,
                 elapsed_ms,
                 self.learn.hints_shown as u32,
             );
@@ -422,24 +628,328 @@ impl AppState {
             self.learn.solved_rt_ms = Some(elapsed_ms);
             self.refresh_analytics();
         }
+    }
+
+    fn handle_learn_choice(&mut self, choice_idx: usize) {
+        let Some(item) = self.current_learn_item().cloned() else {
+            return;
+        };
+        let Some(correct_idx) = item.correct_choice_index() else {
+            return;
+        };
+        if self.learn.revealed || choice_idx >= item.choice_count() {
+            return;
+        }
+        let is_correct = choice_idx == correct_idx;
+        self.record_learn_result(&item, choice_idx, correct_idx, is_correct);
 
         if is_correct || self.learn.instant_reveal_on_wrong {
             self.learn.selected_choice = Some(choice_idx);
+            self.learn.solved_correct = Some(is_correct);
             self.learn.revealed = true;
-            self.learn.retry_wrong_choice = None;
+            self.learn.retry_wrong_msg = None;
             if !is_correct {
-                if let Some(diff) = compare_choices(
-                    &item.choices[choice_idx],
-                    &item.choices[item.correct_index],
-                ) {
-                    self.learn.cached_diff = Some((item.id.clone(), choice_idx, diff));
+                if let QuestionPayload::Matrix { choices, .. } = &item.payload {
+                    if let Some(diff) = compare_choices(&choices[choice_idx], &choices[correct_idx]) {
+                        self.learn.cached_diff = Some((item.id.clone(), choice_idx, diff));
+                    }
                 }
             }
         } else {
             self.learn.selected_choice = Some(choice_idx);
-            self.learn.retry_wrong_choice = Some(choice_idx);
+            self.learn.retry_wrong_msg = Some(format!(
+                "Choice #{} isn't right — try again with the hint below!",
+                choice_idx + 1
+            ));
             if self.learn.hints_shown < item.hints.len() {
                 self.learn.hints_shown += 1;
+            }
+        }
+    }
+
+    fn handle_word_submit(&mut self) {
+        let Some(item) = self.current_learn_item().cloned() else {
+            return;
+        };
+        if self.learn.revealed {
+            return;
+        }
+        let QuestionPayload::WordInsight {
+            accepted_answers, ..
+        } = &item.payload
+        else {
+            return;
+        };
+        let typed = self.learn.word_edit.text.trim().to_lowercase();
+        if typed.is_empty() {
+            return;
+        }
+        let is_correct = accepted_answers.iter().any(|a| a == &typed);
+        self.record_learn_result(&item, usize::from(is_correct), 1, is_correct);
+
+        if is_correct || self.learn.instant_reveal_on_wrong {
+            self.learn.solved_correct = Some(is_correct);
+            self.learn.revealed = true;
+            self.learn.retry_wrong_msg = None;
+        } else {
+            self.learn.retry_wrong_msg = Some(format!(
+                "\"{}\" doesn't pair with all three cues — try again or use a hint!",
+                typed
+            ));
+            if self.learn.hints_shown < item.hints.len() {
+                self.learn.hints_shown += 1;
+            }
+        }
+    }
+
+    fn arc_paint_cell(&mut self, r: usize, c: usize) {
+        if self.learn.revealed {
+            return;
+        }
+        if let Some(row) = self.learn.arc_grid.get(r) {
+            if let Some(&old) = row.get(c) {
+                if old != self.learn.arc_color {
+                    self.learn.arc_undo.push(self.learn.arc_grid.clone());
+                    if self.learn.arc_undo.len() > 60 {
+                        self.learn.arc_undo.remove(0);
+                    }
+                    self.learn.arc_grid[r][c] = self.learn.arc_color;
+                }
+            }
+        }
+    }
+
+    fn arc_pick_color(&mut self, color: u8) {
+        self.learn.arc_color = color.min(9);
+    }
+
+    fn arc_resize(&mut self, dr: i32, dc: i32) {
+        if self.learn.revealed {
+            return;
+        }
+        let cur_r = self.learn.arc_grid.len() as i32;
+        let cur_c = self.learn.arc_grid.first().map(|r| r.len()).unwrap_or(1) as i32;
+        let new_r = (cur_r + dr).clamp(1, 20) as usize;
+        let new_c = (cur_c + dc).clamp(1, 20) as usize;
+        self.learn.arc_undo.push(self.learn.arc_grid.clone());
+        let mut next = vec![vec![0u8; new_c]; new_r];
+        for r in 0..new_r.min(self.learn.arc_grid.len()) {
+            for c in 0..new_c.min(self.learn.arc_grid[r].len()) {
+                next[r][c] = self.learn.arc_grid[r][c];
+            }
+        }
+        self.learn.arc_grid = next;
+    }
+
+    fn arc_copy_input(&mut self) {
+        if self.learn.revealed {
+            return;
+        }
+        if let Some(item) = self.current_learn_item().cloned() {
+            if let QuestionPayload::ArcGrid { test_input, .. } = item.payload {
+                self.learn.arc_undo.push(self.learn.arc_grid.clone());
+                self.learn.arc_grid = test_input;
+            }
+        }
+    }
+
+    fn arc_undo(&mut self) {
+        if !self.learn.revealed {
+            if let Some(prev) = self.learn.arc_undo.pop() {
+                self.learn.arc_grid = prev;
+            }
+        }
+    }
+
+    fn arc_clear(&mut self) {
+        if self.learn.revealed {
+            return;
+        }
+        self.learn.arc_undo.push(self.learn.arc_grid.clone());
+        for row in &mut self.learn.arc_grid {
+            for cell in row {
+                *cell = 0;
+            }
+        }
+    }
+
+    fn arc_submit(&mut self) {
+        let Some(item) = self.current_learn_item().cloned() else {
+            return;
+        };
+        if self.learn.revealed {
+            return;
+        }
+        let QuestionPayload::ArcGrid {
+            expected_output, ..
+        } = &item.payload
+        else {
+            return;
+        };
+        let is_correct = &self.learn.arc_grid == expected_output;
+        self.record_learn_result(&item, usize::from(is_correct), 1, is_correct);
+
+        if is_correct || self.learn.instant_reveal_on_wrong {
+            self.learn.solved_correct = Some(is_correct);
+            self.learn.revealed = true;
+            self.learn.retry_wrong_msg = None;
+        } else {
+            let exp_h = expected_output.len();
+            let exp_w = expected_output.first().map(|r| r.len()).unwrap_or(0);
+            let cur_h = self.learn.arc_grid.len();
+            let cur_w = self.learn.arc_grid.first().map(|r| r.len()).unwrap_or(0);
+            let detail = if exp_h != cur_h || exp_w != cur_w {
+                format!(
+                    "Grid size doesn't match yet (yours is {}×{}, expected is {}×{}).",
+                    cur_h, cur_w, exp_h, exp_w
+                )
+            } else {
+                let mut diff_cells = 0usize;
+                for r in 0..exp_h {
+                    for c in 0..exp_w {
+                        if self.learn.arc_grid[r][c] != expected_output[r][c] {
+                            diff_cells += 1;
+                        }
+                    }
+                }
+                format!(
+                    "{} cell(s) differ from the expected output — refine your rule or press Reveal (R) for the cell-by-cell diff!",
+                    diff_cells
+                )
+            };
+            self.learn.retry_wrong_msg = Some(detail);
+            if self.learn.hints_shown < item.hints.len() {
+                self.learn.hints_shown += 1;
+            }
+        }
+    }
+
+    fn wason_test_triple(&mut self) {
+        let Some(item) = self.current_learn_item().cloned() else {
+            return;
+        };
+        let QuestionPayload::WasonDiscovery(spec) = item.payload else {
+            return;
+        };
+        let a = self.learn.wason_a.text.trim().parse::<i32>();
+        let b = self.learn.wason_b.text.trim().parse::<i32>();
+        let c = self.learn.wason_c.text.trim().parse::<i32>();
+        match (a, b, c) {
+            (Ok(av), Ok(bv), Ok(cv)) => {
+                let triple = [av, bv, cv];
+                let fits = spec.rule_kind.matches(triple);
+                self.learn.wason_tested.push((triple, fits));
+                self.learn.wason_err = None;
+                self.learn.wason_a = TextEdit::new("");
+                self.learn.wason_b = TextEdit::new("");
+                self.learn.wason_c = TextEdit::new("");
+            }
+            _ => {
+                self.learn.wason_err = Some("Enter 3 integers.".into());
+            }
+        }
+    }
+
+    fn wason_toggle_commit(&mut self) {
+        self.learn.wason_commit_mode = !self.learn.wason_commit_mode;
+    }
+
+    fn wason_set_diag(&mut self, idx: usize, val: bool) {
+        if let Some(slot) = self.learn.wason_diag_preds.get_mut(idx) {
+            *slot = Some(val);
+        }
+    }
+
+    fn wason_pick_rule(&mut self, idx: usize) {
+        self.learn.wason_selected_rule = Some(idx);
+    }
+
+    fn wason_submit_theory(&mut self) {
+        let Some(item) = self.current_learn_item().cloned() else {
+            return;
+        };
+        let QuestionPayload::WasonDiscovery(spec) = &item.payload else {
+            return;
+        };
+        let diag_ok = spec
+            .diagnostic_triples
+            .iter()
+            .enumerate()
+            .all(|(i, &(_, actual))| self.learn.wason_diag_preds.get(i).copied().flatten() == Some(actual));
+        let rule_ok = self.learn.wason_selected_rule == Some(spec.correct_candidate);
+        let is_correct = diag_ok && rule_ok;
+        let sel = self.learn.wason_selected_rule.unwrap_or(0);
+        self.record_learn_result(&item, sel, spec.correct_candidate, is_correct);
+        self.learn.selected_choice = Some(sel);
+        self.learn.solved_correct = Some(is_correct);
+        self.learn.revealed = true;
+    }
+
+    fn tol_click_peg(&mut self, peg_idx: usize) {
+        let Some(item) = self.current_learn_item().cloned() else {
+            return;
+        };
+        if self.learn.revealed {
+            return;
+        }
+        let QuestionPayload::TowerOfLondon(spec) = &item.payload else {
+            return;
+        };
+        match self.learn.tol_selected_peg {
+            None => {
+                if !self.learn.tol_pegs[peg_idx].is_empty() {
+                    self.learn.tol_selected_peg = Some(peg_idx);
+                }
+            }
+            Some(from) => {
+                self.learn.tol_selected_peg = None;
+                if from == peg_idx {
+                    return;
+                }
+                if self.learn.tol_pegs[peg_idx].len() >= spec.peg_capacities[peg_idx] {
+                    return;
+                }
+                self.learn.tol_undo.push(self.learn.tol_pegs.clone());
+                if let Some(ball) = self.learn.tol_pegs[from].pop() {
+                    self.learn.tol_pegs[peg_idx].push(ball);
+                    self.learn.tol_moves += 1;
+                }
+                if self.learn.tol_pegs == spec.goal {
+                    let optimal = self.learn.tol_moves <= spec.optimal_moves;
+                    self.record_learn_result(&item, self.learn.tol_moves, spec.optimal_moves, optimal);
+                    self.learn.solved_correct = Some(optimal);
+                    self.learn.revealed = true;
+                    if !optimal {
+                        self.learn.retry_wrong_msg = Some(format!(
+                            "Goal reached in {} moves (optimal par is {} moves) — inspect the shortest path below!",
+                            self.learn.tol_moves, spec.optimal_moves
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn tol_undo(&mut self) {
+        if !self.learn.revealed {
+            if let Some(prev) = self.learn.tol_undo.pop() {
+                self.learn.tol_pegs = prev;
+                self.learn.tol_moves = self.learn.tol_moves.saturating_sub(1);
+                self.learn.tol_selected_peg = None;
+            }
+        }
+    }
+
+    fn tol_reset(&mut self) {
+        if self.learn.revealed {
+            return;
+        }
+        if let Some(item) = self.current_learn_item().cloned() {
+            if let QuestionPayload::TowerOfLondon(spec) = item.payload {
+                self.learn.tol_pegs = spec.start;
+                self.learn.tol_undo.clear();
+                self.learn.tol_selected_peg = None;
+                self.learn.tol_moves = 0;
             }
         }
     }
@@ -449,13 +959,20 @@ impl AppState {
             return;
         };
         self.learn.revealed = true;
-        self.learn.overlay = OverlayMode::suggested_for(&item);
-        if let Some(sel) = self.learn.selected_choice {
-            if sel != item.correct_index && sel < item.choices.len() {
-                if let Some(diff) =
-                    compare_choices(&item.choices[sel], &item.choices[item.correct_index])
+        if matches!(item.payload, QuestionPayload::Matrix { .. }) {
+            self.learn.overlay = OverlayMode::suggested_for(&item);
+            if let Some(sel) = self.learn.selected_choice {
+                if let QuestionPayload::Matrix {
+                    choices,
+                    correct_index,
+                    ..
+                } = &item.payload
                 {
-                    self.learn.cached_diff = Some((item.id.clone(), sel, diff));
+                    if sel != *correct_index && sel < choices.len() {
+                        if let Some(diff) = compare_choices(&choices[sel], &choices[*correct_index]) {
+                            self.learn.cached_diff = Some((item.id.clone(), sel, diff));
+                        }
+                    }
                 }
             }
         }
@@ -483,7 +1000,18 @@ impl AppState {
         }
     }
 
+    fn jump_to_drill_domain(&mut self, dom: CognitiveDomain) {
+        self.learn.domain_filter = Some(dom);
+        self.learn.bank_filter = "all".into();
+        self.learn.diff_filter = None;
+        self.learn.rule_filter = "all".into();
+        self.learn.queue_mode = LearnQueueMode::FlowZone;
+        self.rebuild_learn_queue();
+        self.tab = ActiveTab::Learn;
+    }
+
     fn jump_to_drill_rule(&mut self, rule_category: String) {
+        self.learn.domain_filter = None;
         self.learn.bank_filter = "all".into();
         self.learn.diff_filter = None;
         self.learn.rule_filter = rule_category;
@@ -493,6 +1021,7 @@ impl AppState {
     }
 
     fn jump_to_missed_queue(&mut self) {
+        self.learn.domain_filter = None;
         self.learn.bank_filter = "all".into();
         self.learn.diff_filter = None;
         self.learn.rule_filter = "all".into();
@@ -503,160 +1032,269 @@ impl AppState {
 
     fn start_test_preset(&mut self) {
         let mut rng = thread_rng();
-        let (preset_name, bank_id, time_limit_secs, mut indices) = match self.test.selected_preset {
-            TestPreset::ApmStyle => {
-                let pick_bucket = |items: &[MatrixItem],
-                                   hist: &HashMap<String, (usize, usize)>,
-                                   cat: &str,
-                                   want: usize,
-                                   rng: &mut rand::rngs::ThreadRng|
-                 -> Vec<usize> {
-                    let mut unseen: Vec<usize> = items
+        let (preset_name, domain, bank_id, time_limit_secs, mut indices) =
+            match self.test.selected_preset {
+                TestPreset::CognitiveDecathlon => {
+                    let pick_dom = |items: &[QuestionItem],
+                                    dom: CognitiveDomain,
+                                    want: usize,
+                                    rng: &mut rand::rngs::ThreadRng|
+                     -> Vec<usize> {
+                        let mut pool: Vec<usize> = items
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, it)| it.domain == dom && it.supports_timed_test())
+                            .map(|(i, _)| i)
+                            .collect();
+                        pool.shuffle(rng);
+                        pool.truncate(want);
+                        pool
+                    };
+                    let mut chosen = Vec::new();
+                    chosen.extend(pick_dom(&self.items, CognitiveDomain::Matrix, 3, &mut rng));
+                    chosen.extend(pick_dom(&self.items, CognitiveDomain::MentalRotation, 3, &mut rng));
+                    chosen.extend(pick_dom(&self.items, CognitiveDomain::WordInsight, 3, &mut rng));
+                    chosen.extend(pick_dom(&self.items, CognitiveDomain::LogicBayes, 3, &mut rng));
+                    if chosen.len() < 12 {
+                        let mut extra: Vec<usize> = self
+                            .items
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, it)| it.supports_timed_test() && !chosen.contains(i))
+                            .map(|(i, _)| i)
+                            .collect();
+                        extra.shuffle(&mut rng);
+                        extra.truncate(12 - chosen.len());
+                        chosen.extend(extra);
+                    }
+                    chosen.shuffle(&mut rng);
+                    (
+                        "Cognitive Decathlon (Mixed)".to_string(),
+                        "mixed".to_string(),
+                        "all".to_string(),
+                        15 * 60,
+                        chosen,
+                    )
+                }
+                TestPreset::SpatialSprint => {
+                    let mut chosen: Vec<usize> = self
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, it)| it.domain == CognitiveDomain::MentalRotation)
+                        .map(|(i, _)| i)
+                        .collect();
+                    chosen.shuffle(&mut rng);
+                    chosen.truncate(24);
+                    (
+                        "3D Spatial Rotation Sprint (24 items)".to_string(),
+                        "mental_rotation".to_string(),
+                        "mental_rotation".to_string(),
+                        5 * 60,
+                        chosen,
+                    )
+                }
+                TestPreset::RatChallenge => {
+                    let mut chosen: Vec<usize> = self
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, it)| it.domain == CognitiveDomain::WordInsight)
+                        .map(|(i, _)| i)
+                        .collect();
+                    chosen.shuffle(&mut rng);
+                    chosen.truncate(15);
+                    chosen.sort_by(|&a, &b| {
+                        self.items[a]
+                            .difficulty
+                            .partial_cmp(&self.items[b].difficulty)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    (
+                        "RAT 15-Item Insight Challenge".to_string(),
+                        "word_insight".to_string(),
+                        "rat_144".to_string(),
+                        5 * 60,
+                        chosen,
+                    )
+                }
+                TestPreset::LogicBattery => {
+                    let mut syl: Vec<usize> = self
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, it)| it.bank_id == "ccobra_syllogisms")
+                        .map(|(i, _)| i)
+                        .collect();
+                    let mut crt: Vec<usize> = self
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, it)| it.bank_id == "crt_bayes")
+                        .map(|(i, _)| i)
+                        .collect();
+                    syl.shuffle(&mut rng);
+                    crt.shuffle(&mut rng);
+                    syl.truncate(6);
+                    crt.truncate(6);
+                    syl.extend(crt);
+                    syl.sort_by(|&a, &b| {
+                        self.items[a]
+                            .difficulty
+                            .partial_cmp(&self.items[b].difficulty)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    (
+                        "Rationality & Logic Battery (12 items)".to_string(),
+                        "logic_bayes".to_string(),
+                        "logic_bayes".to_string(),
+                        12 * 60,
+                        syl,
+                    )
+                }
+                TestPreset::ApmStyle => {
+                    let pick_bucket = |items: &[QuestionItem],
+                                       hist: &HashMap<String, (usize, usize)>,
+                                       cat: &str,
+                                       want: usize,
+                                       rng: &mut rand::rngs::ThreadRng|
+                     -> Vec<usize> {
+                        let mut unseen: Vec<usize> = items
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, it)| {
+                                it.bank_id == "sandia"
+                                    && it.rule_category == cat
+                                    && !hist.contains_key(&it.id)
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        let mut seen: Vec<usize> = items
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, it)| {
+                                it.bank_id == "sandia"
+                                    && it.rule_category == cat
+                                    && hist.contains_key(&it.id)
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        unseen.shuffle(rng);
+                        seen.shuffle(rng);
+                        unseen.extend(seen);
+                        unseen.truncate(want);
+                        unseen
+                    };
+                    let mut chosen = Vec::new();
+                    chosen.extend(pick_bucket(&self.items, &self.item_history, "1-Relation", 6, &mut rng));
+                    chosen.extend(pick_bucket(&self.items, &self.item_history, "2-Relation", 10, &mut rng));
+                    chosen.extend(pick_bucket(&self.items, &self.item_history, "3-Relation", 14, &mut rng));
+                    chosen.extend(pick_bucket(&self.items, &self.item_history, "Logic (OR/AND/XOR)", 6, &mut rng));
+                    chosen.sort_by(|&a, &b| {
+                        self.items[a]
+                            .difficulty
+                            .partial_cmp(&self.items[b].difficulty)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    (
+                        "APM-Style Exam (36 items)".to_string(),
+                        "matrix".to_string(),
+                        "sandia".to_string(),
+                        40 * 60,
+                        chosen,
+                    )
+                }
+                TestPreset::MarsSprint => {
+                    let prefix = format!("{} ", self.test.mars_form);
+                    let mut chosen: Vec<usize> = self
+                        .items
                         .iter()
                         .enumerate()
                         .filter(|(_, it)| {
-                            it.bank_id == "sandia"
-                                && it.rule_category == cat
-                                && !hist.contains_key(&it.id)
+                            it.bank_id == "mars_ib" && it.display_code.starts_with(&prefix)
                         })
                         .map(|(i, _)| i)
                         .collect();
-                    let mut seen: Vec<usize> = items
+                    chosen.sort_by(|&a, &b| {
+                        self.items[a].display_code.cmp(&self.items[b].display_code)
+                    });
+                    (
+                        format!("MaRs-IB Standard Sprint ({})", self.test.mars_form),
+                        "matrix".to_string(),
+                        "mars_ib".to_string(),
+                        8 * 60,
+                        chosen,
+                    )
+                }
+                TestPreset::QuickDiag => {
+                    let mut pool: Vec<usize> = self
+                        .items
                         .iter()
                         .enumerate()
                         .filter(|(_, it)| {
-                            it.bank_id == "sandia"
-                                && it.rule_category == cat
-                                && hist.contains_key(&it.id)
+                            it.supports_timed_test()
+                                && (self.test.custom_bank == "all"
+                                    || it.bank_id == self.test.custom_bank)
                         })
                         .map(|(i, _)| i)
                         .collect();
-                    unseen.shuffle(rng);
-                    seen.shuffle(rng);
-                    unseen.extend(seen);
-                    unseen.truncate(want);
-                    unseen
-                };
-
-                let mut chosen = Vec::new();
-                chosen.extend(pick_bucket(
-                    &self.items,
-                    &self.item_history,
-                    "1-Relation",
-                    6,
-                    &mut rng,
-                ));
-                chosen.extend(pick_bucket(
-                    &self.items,
-                    &self.item_history,
-                    "2-Relation",
-                    10,
-                    &mut rng,
-                ));
-                chosen.extend(pick_bucket(
-                    &self.items,
-                    &self.item_history,
-                    "3-Relation",
-                    14,
-                    &mut rng,
-                ));
-                chosen.extend(pick_bucket(
-                    &self.items,
-                    &self.item_history,
-                    "Logic (OR/AND/XOR)",
-                    6,
-                    &mut rng,
-                ));
-                chosen.sort_by(|&a, &b| {
-                    self.items[a]
-                        .difficulty
-                        .partial_cmp(&self.items[b].difficulty)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                (
-                    "APM-Style Exam (36 items)".to_string(),
-                    "sandia".to_string(),
-                    40 * 60,
-                    chosen,
-                )
-            }
-            TestPreset::MarsSprint => {
-                let prefix = format!("{} ", self.test.mars_form);
-                let mut chosen: Vec<usize> = self
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, it)| {
-                        it.bank_id == "mars_ib" && it.display_code.starts_with(&prefix)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                chosen.sort_by(|&a, &b| {
-                    self.items[a].display_code.cmp(&self.items[b].display_code)
-                });
-                (
-                    format!("MaRs-IB Standard Sprint ({})", self.test.mars_form),
-                    "mars_ib".to_string(),
-                    8 * 60,
-                    chosen,
-                )
-            }
-            TestPreset::QuickDiag => {
-                let mut pool: Vec<usize> = self
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, it)| {
-                        self.test.custom_bank == "all" || it.bank_id == self.test.custom_bank
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                pool.shuffle(&mut rng);
-                pool.truncate(12);
-                pool.sort_by(|&a, &b| {
-                    self.items[a]
-                        .difficulty
-                        .partial_cmp(&self.items[b].difficulty)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                (
-                    "Quick Diagnostic (12 items)".to_string(),
-                    self.test.custom_bank.clone(),
-                    15 * 60,
-                    pool,
-                )
-            }
-            TestPreset::Custom => {
-                let mut pool: Vec<usize> = self
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, it)| {
-                        self.test.custom_bank == "all" || it.bank_id == self.test.custom_bank
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                pool.shuffle(&mut rng);
-                pool.truncate(self.test.custom_count.max(1));
-                if self.test.custom_ordered {
+                    pool.shuffle(&mut rng);
+                    pool.truncate(12);
                     pool.sort_by(|&a, &b| {
                         self.items[a]
                             .difficulty
                             .partial_cmp(&self.items[b].difficulty)
                             .unwrap_or(std::cmp::Ordering::Equal)
                     });
+                    (
+                        "Quick Diagnostic (12 items)".to_string(),
+                        "mixed".to_string(),
+                        self.test.custom_bank.clone(),
+                        15 * 60,
+                        pool,
+                    )
                 }
-                (
-                    format!("Custom Exam ({} items)", pool.len()),
-                    self.test.custom_bank.clone(),
-                    self.test.custom_minutes.max(1) * 60,
-                    pool,
-                )
-            }
-        };
+                TestPreset::Custom => {
+                    let mut pool: Vec<usize> = self
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, it)| {
+                            it.supports_timed_test()
+                                && (self.test.custom_bank == "all"
+                                    || it.bank_id == self.test.custom_bank)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    pool.shuffle(&mut rng);
+                    pool.truncate(self.test.custom_count.max(1));
+                    if self.test.custom_ordered {
+                        pool.sort_by(|&a, &b| {
+                            self.items[a]
+                                .difficulty
+                                .partial_cmp(&self.items[b].difficulty)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    }
+                    (
+                        format!("Custom Exam ({} items)", pool.len()),
+                        "mixed".to_string(),
+                        self.test.custom_bank.clone(),
+                        self.test.custom_minutes.max(1) * 60,
+                        pool,
+                    )
+                }
+            };
 
         if indices.is_empty() {
-            indices = (0..self.items.len().min(12)).collect();
+            indices = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| it.supports_timed_test())
+                .take(12)
+                .map(|(i, _)| i)
+                .collect();
         }
         if indices.is_empty() {
             return;
@@ -666,9 +1304,12 @@ impl AppState {
         let now = Instant::now();
         self.test.phase = TestPhase::Running(ActiveTest {
             preset_name,
+            domain,
             bank_id,
             item_indices: indices,
             answers: vec![None; n],
+            text_answers: vec![String::new(); n],
+            word_edit: TextEdit::new(""),
             flagged: vec![false; n],
             item_elapsed_ms: vec![0; n],
             current_idx: 0,
@@ -677,6 +1318,28 @@ impl AppState {
             time_limit_secs,
             confirm_submit: false,
         });
+    }
+
+    fn is_test_item_answered(item: &QuestionItem, ans: Option<usize>, txt: &str) -> bool {
+        match &item.payload {
+            QuestionPayload::WordInsight { .. } => !txt.trim().is_empty(),
+            _ => ans.is_some(),
+        }
+    }
+
+    fn is_test_item_correct(item: &QuestionItem, ans: Option<usize>, txt: &str) -> bool {
+        match &item.payload {
+            QuestionPayload::WordInsight {
+                accepted_answers, ..
+            } => {
+                let norm = txt.trim().to_lowercase();
+                !norm.is_empty() && accepted_answers.iter().any(|a| a == &norm)
+            }
+            _ => match (ans, item.correct_choice_index()) {
+                (Some(a), Some(c)) => a == c,
+                _ => false,
+            },
+        }
     }
 
     fn finish_active_test(&mut self) {
@@ -689,19 +1352,26 @@ impl AppState {
         let cur = active.current_idx;
         if cur < active.item_elapsed_ms.len() {
             active.item_elapsed_ms[cur] += active.item_entered_at.elapsed().as_millis() as u64;
+            if matches!(
+                self.items[active.item_indices[cur]].payload,
+                QuestionPayload::WordInsight { .. }
+            ) {
+                active.text_answers[cur] = active.word_edit.text.trim().to_string();
+            }
         }
         let total_elapsed_ms = active.started_at.elapsed().as_millis() as u64;
 
         let mut correct_count = 0usize;
+        let mut item_correct = Vec::with_capacity(active.item_indices.len());
         let mut norm_sum = 0.0f32;
         let mut norm_count = 0usize;
 
         for (i, &item_idx) in active.item_indices.iter().enumerate() {
             let item = &self.items[item_idx];
-            if let Some(ans) = active.answers[i] {
-                if ans == item.correct_index {
-                    correct_count += 1;
-                }
+            let ok = Self::is_test_item_correct(item, active.answers[i], &active.text_answers[i]);
+            item_correct.push(ok);
+            if ok {
+                correct_count += 1;
             }
             if let Some(a) = item.norm_accuracy {
                 norm_sum += a;
@@ -718,6 +1388,7 @@ impl AppState {
             .storage
             .record_test_session(
                 &active.preset_name,
+                &active.domain,
                 &active.bank_id,
                 active.item_indices.len(),
                 correct_count,
@@ -729,15 +1400,19 @@ impl AppState {
 
         for (i, &item_idx) in active.item_indices.iter().enumerate() {
             let item = &self.items[item_idx];
-            if let Some(ans) = active.answers[i] {
+            if Self::is_test_item_answered(item, active.answers[i], &active.text_answers[i]) {
+                let sel = active.answers[i].unwrap_or(usize::from(item_correct[i]));
+                let cor = item.correct_choice_index().unwrap_or(1);
                 let _ = self.storage.record_attempt(
                     &item.id,
+                    item.domain.id(),
                     &item.bank_id,
                     &item.rule_category,
                     "test",
                     session_id,
-                    ans,
-                    item.correct_index,
+                    sel,
+                    cor,
+                    item_correct[i],
                     active.item_elapsed_ms[i],
                     0,
                 );
@@ -749,6 +1424,8 @@ impl AppState {
             preset_name: active.preset_name,
             item_indices: active.item_indices,
             answers: active.answers,
+            text_answers: active.text_answers,
+            item_correct,
             item_elapsed_ms: active.item_elapsed_ms,
             total_elapsed_ms,
             time_limit_secs: active.time_limit_secs,
@@ -762,16 +1439,21 @@ impl AppState {
         self.test.phase = TestPhase::Finished(fin);
     }
 
-    fn compute_review_diff(items: &[MatrixItem], fin: &mut FinishedTest) {
+    fn compute_review_diff(items: &[QuestionItem], fin: &mut FinishedTest) {
         fin.cached_diff = None;
         if let Some(&item_idx) = fin.item_indices.get(fin.review_idx) {
             let item = &items[item_idx];
-            if let Some(sel) = fin.answers[fin.review_idx] {
-                if sel != item.correct_index && sel < item.choices.len() {
-                    if let Some(d) =
-                        compare_choices(&item.choices[sel], &item.choices[item.correct_index])
-                    {
-                        fin.cached_diff = Some((item.id.clone(), sel, d));
+            if let QuestionPayload::Matrix {
+                choices,
+                correct_index,
+                ..
+            } = &item.payload
+            {
+                if let Some(sel) = fin.answers[fin.review_idx] {
+                    if sel != *correct_index && sel < choices.len() {
+                        if let Some(d) = compare_choices(&choices[sel], &choices[*correct_index]) {
+                            fin.cached_diff = Some((item.id.clone(), sel, d));
+                        }
                     }
                 }
             }
@@ -793,8 +1475,15 @@ impl AppState {
             if idx < active.item_indices.len() && idx != active.current_idx {
                 let cur = active.current_idx;
                 active.item_elapsed_ms[cur] += active.item_entered_at.elapsed().as_millis() as u64;
+                if matches!(
+                    self.items[active.item_indices[cur]].payload,
+                    QuestionPayload::WordInsight { .. }
+                ) {
+                    active.text_answers[cur] = active.word_edit.text.trim().to_string();
+                }
                 active.current_idx = idx;
                 active.item_entered_at = Instant::now();
+                active.word_edit = TextEdit::new(&active.text_answers[idx]);
             }
         }
     }
@@ -803,6 +1492,17 @@ impl AppState {
         if let TestPhase::Running(active) = &mut self.test.phase {
             let cur = active.current_idx;
             active.answers[cur] = Some(choice_idx);
+        }
+    }
+
+    fn test_commit_word(&mut self) {
+        if let TestPhase::Running(active) = &mut self.test.phase {
+            let cur = active.current_idx;
+            active.text_answers[cur] = active.word_edit.text.trim().to_string();
+            if cur + 1 < active.item_indices.len() {
+                let next = cur + 1;
+                self.test_jump(next);
+            }
         }
     }
 
@@ -880,6 +1580,35 @@ pub fn poll_app(s: &mut AppState, _t: f64, tx: &mut Tx) -> bool {
 }
 
 pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Enter) && tx.text_focused() {
+        if s.tab == ActiveTab::Learn {
+            if let Some(item) = s.current_learn_item() {
+                match item.payload {
+                    QuestionPayload::WordInsight { .. } => {
+                        s.handle_word_submit();
+                        return true;
+                    }
+                    QuestionPayload::WasonDiscovery(_) => {
+                        s.wason_test_triple();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        } else if s.tab == ActiveTab::Test {
+            if let TestPhase::Running(active) = &s.test.phase {
+                if matches!(
+                    s.items[active.item_indices[active.current_idx]].payload,
+                    QuestionPayload::WordInsight { .. }
+                ) {
+                    s.test_commit_word();
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     if tx.text_focused() {
         return false;
     }
@@ -893,22 +1622,31 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 tx.toggle_full_screen();
                 true
             }
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
-                let idx = (ch.as_bytes()[0] - b'1') as usize;
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                let digit = (ch.as_bytes()[0] - b'0') as usize;
                 match s.tab {
                     ActiveTab::Learn => {
-                        s.handle_learn_choice(idx);
-                        true
+                        if let Some(item) = s.current_learn_item() {
+                            if matches!(item.payload, QuestionPayload::ArcGrid { .. }) {
+                                s.arc_pick_color(digit as u8);
+                                return true;
+                            }
+                            if digit >= 1 && digit <= item.choice_count() {
+                                s.handle_learn_choice(digit - 1);
+                                return true;
+                            }
+                        }
+                        false
                     }
                     ActiveTab::Test => {
                         if let TestPhase::Running(active) = &s.test.phase {
                             let max_c = s
                                 .items
                                 .get(active.item_indices[active.current_idx])
-                                .map(|it| it.choices.len())
+                                .map(|it| it.choice_count())
                                 .unwrap_or(0);
-                            if idx < max_c {
-                                s.test_pick(idx);
+                            if digit >= 1 && digit <= max_c {
+                                s.test_pick(digit - 1);
                                 return true;
                             }
                         }
@@ -917,6 +1655,54 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     _ => false,
                 }
             }
+            "s" | "S" => match s.tab {
+                ActiveTab::Learn => {
+                    if let Some(item) = s.current_learn_item() {
+                        if matches!(item.payload, QuestionPayload::MentalRotation { .. }) {
+                            s.handle_learn_choice(0);
+                            return true;
+                        }
+                    }
+                    false
+                }
+                ActiveTab::Test => {
+                    if let TestPhase::Running(active) = &s.test.phase {
+                        if matches!(
+                            s.items[active.item_indices[active.current_idx]].payload,
+                            QuestionPayload::MentalRotation { .. }
+                        ) {
+                            s.test_pick(0);
+                            return true;
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            },
+            "d" | "D" => match s.tab {
+                ActiveTab::Learn => {
+                    if let Some(item) = s.current_learn_item() {
+                        if matches!(item.payload, QuestionPayload::MentalRotation { .. }) {
+                            s.handle_learn_choice(1);
+                            return true;
+                        }
+                    }
+                    false
+                }
+                ActiveTab::Test => {
+                    if let TestPhase::Running(active) = &s.test.phase {
+                        if matches!(
+                            s.items[active.item_indices[active.current_idx]].payload,
+                            QuestionPayload::MentalRotation { .. }
+                        ) {
+                            s.test_pick(1);
+                            return true;
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            },
             "h" | "H" if s.tab == ActiveTab::Learn => {
                 s.learn_hint();
                 true
@@ -1034,7 +1820,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         brand = brand.child(icon(&icons::BRAIN, 22.0).color(k.c.icon_accent));
     }
     brand = brand.child(
-        text("Raven Matrix Trainer")
+        text("Brain Training")
             .font(font_bold(16.0))
             .color(k.c.text_base),
     );
@@ -1142,31 +1928,61 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 fn view_learn(s: &AppState, k: &Kit) -> El {
-    if s.items.is_empty() {
-        return col()
-            .w_full()
-            .h_full()
-            .center()
-            .gap(12.0)
-            .child(icon(&icons::DATABASE, 36.0).color(k.c.icon_muted))
-            .child(
-                text("No Question Banks Installed")
-                    .font(font_bold(18.0))
-                    .color(k.c.text_base),
-            )
-            .child(
-                text("Open the Banks tab to download Sandia Matrices or MaRs-IB, or import a local pack.")
-                    .font(font_regular(13.5))
-                    .color(k.c.text_muted),
-            )
-            .child(
-                Button::new("Open Question Banks")
-                    .icon(&icons::DATABASE)
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Large)
-                    .on_press(|s: &mut AppState| s.tab = ActiveTab::Banks)
-                    .build(k),
-            );
+    let mut domain_bar = row()
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(
+            Button::new("Daily Brain Mix")
+                .icon(&icons::ZAP)
+                .control_size(ControlSize::Regular)
+                .variant(if s.learn.queue_mode == LearnQueueMode::DailyMix {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(|s: &mut AppState| s.start_daily_brain_mix())
+                .build(k),
+        )
+        .child(chip_btn(
+            "All Domains".into(),
+            &icons::SPARKLES,
+            s.learn.domain_filter.is_none() && s.learn.queue_mode != LearnQueueMode::DailyMix,
+            k,
+            |s: &mut AppState| {
+                s.learn.domain_filter = None;
+                s.learn.bank_filter = "all".into();
+                s.learn.rule_filter = "all".into();
+                if s.learn.queue_mode == LearnQueueMode::DailyMix {
+                    s.learn.queue_mode = LearnQueueMode::FlowZone;
+                }
+                s.rebuild_learn_queue();
+            },
+        ));
+
+    for &dom in CognitiveDomain::all() {
+        let count = s.items.iter().filter(|i| i.domain == dom).count();
+        let active = s.learn.domain_filter == Some(dom);
+        domain_bar = domain_bar.child(chip_btn(
+            format!("{} ({})", dom.short_label(), count),
+            domain_icon(dom),
+            active,
+            k,
+            move |s: &mut AppState| {
+                s.learn.domain_filter = Some(dom);
+                s.learn.bank_filter = "all".into();
+                s.learn.rule_filter = "all".into();
+                if s.learn.queue_mode == LearnQueueMode::DailyMix {
+                    s.learn.queue_mode = LearnQueueMode::FlowZone;
+                }
+                s.rebuild_learn_queue();
+            },
+        ));
     }
 
     let bank_label = if s.learn.bank_filter == "all" {
@@ -1182,9 +1998,9 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
     };
 
     let rule_label = if s.learn.rule_filter == "all" {
-        "Rule: All".to_string()
+        "Skill: All".to_string()
     } else {
-        format!("Rule: {}", s.learn.rule_filter)
+        format!("Skill: {}", s.learn.rule_filter)
     };
 
     let diff_label = format!(
@@ -1195,7 +2011,7 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
     let filter_bar = row()
         .w_full()
         .px(16.0)
-        .py(8.0)
+        .py(6.0)
         .gap(8.0)
         .flex_wrap()
         .center_y()
@@ -1253,7 +2069,7 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
         .child(chip_btn(
             format!("Queue: {}", s.learn.queue_mode.label()),
             &icons::SPARKLES,
-            s.learn.queue_mode != LearnQueueMode::Smart,
+            s.learn.queue_mode != LearnQueueMode::FlowZone,
             k,
             |s: &mut AppState| {
                 s.learn.queue_mode = s.learn.queue_mode.next();
@@ -1287,9 +2103,15 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
         ));
 
     let Some(item) = s.current_learn_item() else {
+        let missing_dl = s.learn.domain_filter.is_some_and(|df| {
+            s.banks
+                .iter()
+                .any(|b| b.domain == df && b.downloadable && !b.installed)
+        });
         return col()
             .w_full()
             .h_full()
+            .child(domain_bar)
             .child(filter_bar)
             .child(
                 col()
@@ -1298,22 +2120,37 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
                     .center()
                     .gap(10.0)
                     .child(
-                        text("No items match the active filters.")
-                            .font(font_bold(16.0))
-                            .color(k.c.text_base),
+                        text(if missing_dl {
+                            "This domain's open-science dataset isn't downloaded yet."
+                        } else {
+                            "No items match the active filters."
+                        })
+                        .font(font_bold(16.0))
+                        .color(k.c.text_base),
                     )
                     .child(
-                        Button::new("Reset Filters")
-                            .icon(&icons::ROTATE_CCW)
-                            .variant(ButtonVariant::Contrast)
-                            .on_press(|s: &mut AppState| {
-                                s.learn.bank_filter = "all".into();
-                                s.learn.rule_filter = "all".into();
-                                s.learn.diff_filter = None;
-                                s.learn.queue_mode = LearnQueueMode::Smart;
-                                s.rebuild_learn_queue();
-                            })
-                            .build(k),
+                        row()
+                            .gap(10.0)
+                            .child(
+                                Button::new("Open Banks (1-Click Download)")
+                                    .icon(&icons::DOWNLOAD)
+                                    .variant(ButtonVariant::Contrast)
+                                    .on_press(|s: &mut AppState| s.tab = ActiveTab::Banks)
+                                    .build(k),
+                            )
+                            .child(
+                                Button::new("Reset Filters")
+                                    .icon(&icons::ROTATE_CCW)
+                                    .on_press(|s: &mut AppState| {
+                                        s.learn.domain_filter = None;
+                                        s.learn.bank_filter = "all".into();
+                                        s.learn.rule_filter = "all".into();
+                                        s.learn.diff_filter = None;
+                                        s.learn.queue_mode = LearnQueueMode::FlowZone;
+                                        s.rebuild_learn_queue();
+                                    })
+                                    .build(k),
+                            ),
                     ),
             );
     };
@@ -1328,6 +2165,7 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
         .gap(10.0)
         .center_y()
         .flex_wrap()
+        .child(icon(domain_icon(item.domain), 16.0).color(k.c.icon_accent))
         .child(
             text(format!("{}  |  {}", item.bank_name, item.display_code))
                 .font(font_semibold(14.5))
@@ -1360,34 +2198,6 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
                 .font(font_regular(12.0))
                 .color(k.c.text_faint),
         );
-
-    let mut overlay_bar = row().gap(4.0).flex_wrap().center_y();
-    for &ov in OverlayMode::all() {
-        overlay_bar = overlay_bar.child(
-            Button::new(ov.label())
-                .icon(ov.icon())
-                .control_size(ControlSize::Small)
-                .variant(if s.learn.overlay == ov {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .pressed(s.learn.overlay == ov)
-                .on_press(move |s: &mut AppState| s.learn.overlay = ov)
-                .build(k),
-        );
-    }
-    if s.learn.revealed || s.learn.hints_shown >= 2 {
-        let suggested = OverlayMode::suggested_for(item);
-        overlay_bar = overlay_bar.child(
-            Button::new("Auto-Axis")
-                .icon(&icons::SPARKLES)
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Neutral)
-                .on_press(move |s: &mut AppState| s.learn.overlay = suggested)
-                .build(k),
-        );
-    }
 
     let can_prev = s.learn.pos > 0;
     let can_next = s.learn.pos + 1 < s.learn.queue.len();
@@ -1435,37 +2245,186 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
             .build(k),
     );
 
-    let left_pane = col()
+    let mut left_pane = col()
         .key("learn-left")
-        .w(548.0)
+        .w(600.0)
         .h_full()
         .min_h(0.0)
         .padding(16.0)
         .gap(10.0)
         .scroll(ScrollSpec::default())
-        .child(item_header)
-        .child(overlay_bar)
-        .child(matrix_view(&s.textures, item, 318.0, s.learn.overlay, k))
-        .child(
-            text("Choose the missing bottom-right tile (keys 1-8):")
-                .font(font_medium(13.0))
-                .color(k.c.text_muted),
-        )
-        .child(choice_grid_view(
-            &s.textures,
-            item,
-            s.learn.selected_choice,
-            s.learn.revealed,
-            s.learn.revealed,
-            92.0,
-            AppState::handle_learn_choice,
-        ))
+        .child(item_header);
+
+    match &item.payload {
+        QuestionPayload::Matrix {
+            matrix_image,
+            choices,
+            correct_index,
+        } => {
+            let mut overlay_bar = row().gap(4.0).flex_wrap().center_y();
+            for &ov in OverlayMode::all() {
+                overlay_bar = overlay_bar.child(
+                    Button::new(ov.label())
+                        .icon(ov.icon())
+                        .control_size(ControlSize::Small)
+                        .variant(if s.learn.overlay == ov {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .pressed(s.learn.overlay == ov)
+                        .on_press(move |s: &mut AppState| s.learn.overlay = ov)
+                        .build(k),
+                );
+            }
+            if s.learn.revealed || s.learn.hints_shown >= 2 {
+                let suggested = OverlayMode::suggested_for(item);
+                overlay_bar = overlay_bar.child(
+                    Button::new("Auto-Axis")
+                        .icon(&icons::SPARKLES)
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(move |s: &mut AppState| s.learn.overlay = suggested)
+                        .build(k),
+                );
+            }
+            left_pane = left_pane
+                .child(overlay_bar)
+                .child(matrix_view(&s.textures, matrix_image, 318.0, s.learn.overlay, k))
+                .child(
+                    text("Choose the missing bottom-right tile (keys 1-8):")
+                        .font(font_medium(13.0))
+                        .color(k.c.text_muted),
+                )
+                .child(choice_grid_view(
+                    &s.textures,
+                    &item.id,
+                    choices,
+                    *correct_index,
+                    s.learn.selected_choice,
+                    s.learn.revealed,
+                    s.learn.revealed,
+                    92.0,
+                    AppState::handle_learn_choice,
+                ));
+        }
+        QuestionPayload::MentalRotation {
+            image_path,
+            angle_deg,
+            is_mirrored,
+        } => {
+            left_pane = left_pane.child(mental_rotation_view(
+                &s.textures,
+                image_path,
+                *angle_deg,
+                *is_mirrored,
+                s.learn.selected_choice,
+                s.learn.revealed,
+                s.learn.revealed,
+                k,
+                AppState::handle_learn_choice,
+            ));
+        }
+        QuestionPayload::WordInsight { cues, .. } => {
+            left_pane = left_pane.child(word_insight_view(
+                cues,
+                &s.learn.word_edit,
+                s.learn.revealed,
+                k,
+                |s: &mut AppState| &mut s.learn.word_edit,
+                AppState::handle_word_submit,
+            ));
+        }
+        QuestionPayload::TextChoice {
+            prompt,
+            context_lines,
+            choices,
+            correct_index,
+            ..
+        } => {
+            left_pane = left_pane.child(text_choice_view(
+                &item.id,
+                prompt,
+                context_lines,
+                choices,
+                *correct_index,
+                s.learn.selected_choice,
+                s.learn.revealed,
+                s.learn.revealed,
+                k,
+                AppState::handle_learn_choice,
+            ));
+        }
+        QuestionPayload::ArcGrid {
+            train_examples,
+            test_input,
+            ..
+        } => {
+            left_pane = left_pane.child(arc_painter_view(
+                &item.id,
+                train_examples,
+                test_input,
+                &s.learn.arc_grid,
+                s.learn.arc_color,
+                s.learn.revealed,
+                k,
+                AppState::arc_paint_cell,
+                AppState::arc_pick_color,
+                AppState::arc_resize,
+                AppState::arc_copy_input,
+                AppState::arc_undo,
+                AppState::arc_clear,
+                AppState::arc_submit,
+            ));
+        }
+        QuestionPayload::WasonDiscovery(spec) => {
+            left_pane = left_pane.child(wason_lab_view(
+                spec,
+                &s.learn.wason_a,
+                &s.learn.wason_b,
+                &s.learn.wason_c,
+                &s.learn.wason_tested,
+                s.learn.wason_err.as_deref(),
+                s.learn.wason_commit_mode,
+                &s.learn.wason_diag_preds,
+                s.learn.wason_selected_rule,
+                s.learn.revealed,
+                k,
+                |s: &mut AppState| &mut s.learn.wason_a,
+                |s: &mut AppState| &mut s.learn.wason_b,
+                |s: &mut AppState| &mut s.learn.wason_c,
+                AppState::wason_test_triple,
+                AppState::wason_toggle_commit,
+                AppState::wason_set_diag,
+                AppState::wason_pick_rule,
+                AppState::wason_submit_theory,
+            ));
+        }
+        QuestionPayload::TowerOfLondon(spec) => {
+            left_pane = left_pane.child(tol_view(
+                spec,
+                &s.learn.tol_pegs,
+                s.learn.tol_selected_peg,
+                s.learn.tol_moves,
+                s.learn.revealed,
+                k,
+                AppState::tol_click_peg,
+                AppState::tol_undo,
+                AppState::tol_reset,
+            ));
+        }
+    }
+
+    let key_tip = match item.domain {
+        CognitiveDomain::ArcAgi => "Keys: 0-9 brush color  |  H hint  |  R reveal  |  Left/Right navigate",
+        CognitiveDomain::MentalRotation => "Keys: 1/S Same  |  2/D Mirrored  |  H hint  |  R reveal  |  Left/Right",
+        CognitiveDomain::WordInsight => "Type word + Enter to submit  |  H hint  |  R reveal  |  Left/Right",
+        _ => "Keys: 1-8 pick  |  H hint  |  R reveal  |  F fullscreen  |  Left/Right navigate",
+    };
+
+    left_pane = left_pane
         .child(nav_actions)
-        .child(
-            text("Keys: 1-8 pick  |  H hint  |  R reveal  |  F fullscreen  |  Left/Right navigate")
-                .font(font_regular(11.5))
-                .color(k.c.text_faint),
-        );
+        .child(text(key_tip).font(font_regular(11.5)).color(k.c.text_faint));
 
     let mut right_inner = col().w_full().gap(10.0);
     if s.learn.revealed {
@@ -1475,16 +2434,23 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
             .as_ref()
             .filter(|(id, _, _)| id == &item.id)
             .map(|(_, _, d)| d);
+        let arc_ref = if matches!(item.payload, QuestionPayload::ArcGrid { .. }) {
+            Some(s.learn.arc_grid.as_slice())
+        } else {
+            None
+        };
         right_inner = right_inner.child(explanation_panel_view(
             &s.textures,
             item,
             s.learn.selected_choice,
+            s.learn.solved_correct,
             s.learn.solved_rt_ms,
             diff_ref,
+            arc_ref,
             k,
         ));
     } else {
-        if let Some(wrong_idx) = s.learn.retry_wrong_choice {
+        if let Some(msg) = &s.learn.retry_wrong_msg {
             right_inner = right_inner.child(
                 col()
                     .w_full()
@@ -1499,18 +2465,15 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
                             .center_y()
                             .child(icon(&icons::LIGHTBULB, 16.0).color(k.c.warning.fg))
                             .child(
-                                text(format!(
-                                    "Choice #{} isn't right — try again with the hint below!",
-                                    wrong_idx + 1
-                                ))
-                                .font(font_semibold(14.0))
-                                .color(k.c.warning.fg)
-                                .wrap()
-                                .shrink(),
+                                text(msg.clone())
+                                    .font(font_semibold(14.0))
+                                    .color(k.c.warning.fg)
+                                    .wrap()
+                                    .shrink(),
                             ),
                     )
                     .child(
-                        text("Pick another tile to keep practicing, or press Reveal (R) to inspect the full rule breakdown and side-by-side visual diff.")
+                        text("Keep experimenting, or press Reveal (R) to inspect the full mental-model breakdown.")
                             .font(font_regular(12.5))
                             .color(k.c.text_muted)
                             .wrap(),
@@ -1532,7 +2495,7 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
 
         if s.learn.hints_shown == 0 {
             hints_card = hints_card.child(
-                text("Take your time — Learn Mode is untimed. Toggle the Row/Col/Diagonal guide overlays on the left, or press Hint (H) for a progressive clue.")
+                text("Take your time — Learn Mode is untimed. Press Hint (H) whenever you want a progressive nudge without giving away the solution.")
                     .font(font_regular(13.0))
                     .color(k.c.text_muted)
                     .wrap(),
@@ -1555,11 +2518,21 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
                 .center_y()
                 .child(icon(&icons::CHART, 15.0).color(k.c.icon_accent))
                 .child(
-                    text("Item Norm & History")
+                    text("Item Norm & Flow Zone")
                         .font(font_semibold(14.0))
                         .color(k.c.text_base),
                 ),
         );
+        if s.learn.queue_mode == LearnQueueMode::FlowZone {
+            hist_card = hist_card.child(
+                text(format!(
+                    "Adaptive Flow Target: {:.0}% difficulty (targeting ~70-80% success zone)",
+                    s.flow_target_difficulty() * 100.0
+                ))
+                .font(font_medium(12.5))
+                .color(k.c.text_accent),
+            );
+        }
         if let Some(&(tot, cor)) = s.item_history.get(&item.id) {
             hist_card = hist_card.child(
                 text(format!(
@@ -1577,16 +2550,21 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
             );
         } else {
             hist_card = hist_card.child(
-                text("First time seeing this matrix.")
+                text("First time seeing this puzzle.")
                     .font(font_regular(13.0))
                     .color(k.c.text_muted),
             );
         }
         if let Some(acc) = item.norm_accuracy {
+            let rt_s = item
+                .norm_rt_ms
+                .map(|ms| format!("  |  Median RT: {:.1}s", ms / 1000.0))
+                .unwrap_or_default();
             hist_card = hist_card.child(
                 text(format!(
-                    "Published human norming accuracy: {:.0}%",
-                    acc * 100.0
+                    "Published human norm: {:.0}%{}",
+                    acc * 100.0,
+                    rt_s
                 ))
                 .font(font_regular(13.0))
                 .color(k.c.text_muted),
@@ -1610,6 +2588,7 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
+        .child(domain_bar)
         .child(filter_bar)
         .child(
             row()
@@ -1622,26 +2601,6 @@ fn view_learn(s: &AppState, k: &Kit) -> El {
 }
 
 fn view_test(s: &AppState, k: &Kit) -> El {
-    if s.items.is_empty() {
-        return col()
-            .w_full()
-            .h_full()
-            .center()
-            .gap(12.0)
-            .child(
-                text("No Question Banks Installed")
-                    .font(font_bold(18.0))
-                    .color(k.c.text_base),
-            )
-            .child(
-                Button::new("Open Question Banks")
-                    .icon(&icons::DATABASE)
-                    .variant(ButtonVariant::Contrast)
-                    .on_press(|s: &mut AppState| s.tab = ActiveTab::Banks)
-                    .build(k),
-            );
-    }
-
     match &s.test.phase {
         TestPhase::Setup => view_test_setup(s, k),
         TestPhase::Running(active) => view_test_running(s, active, k),
@@ -1652,13 +2611,17 @@ fn view_test(s: &AppState, k: &Kit) -> El {
 fn view_test_setup(s: &AppState, k: &Kit) -> El {
     let has_sandia = s.items.iter().any(|i| i.bank_id == "sandia");
     let has_mars = s.items.iter().any(|i| i.bank_id == "mars_ib");
+    let has_rot = s
+        .items
+        .iter()
+        .any(|i| i.domain == CognitiveDomain::MentalRotation);
 
     let preset_card = |preset: TestPreset, title: &str, desc: &str, extra: Option<El>| -> El {
         let active = s.test.selected_preset == preset;
         let mut c = col()
             .grow(1.0)
             .min_w(260.0)
-            .padding(16.0)
+            .padding(14.0)
             .gap(8.0)
             .radius(10.0)
             .fill(if active { k.c.layer_02 } else { k.c.layer_01 })
@@ -1676,23 +2639,20 @@ fn view_test_setup(s: &AppState, k: &Kit) -> El {
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(icon(
-                        if active { &icons::CHECK } else { &icons::TIMER },
-                        16.0,
-                    ).color(if active {
-                        k.c.icon_accent
-                    } else {
-                        k.c.icon_muted
-                    }))
                     .child(
-                        text(title)
-                            .font(font_semibold(15.0))
-                            .color(k.c.text_base),
-                    ),
+                        icon(if active { &icons::CHECK } else { &icons::TIMER }, 16.0).color(
+                            if active {
+                                k.c.icon_accent
+                            } else {
+                                k.c.icon_muted
+                            },
+                        ),
+                    )
+                    .child(text(title).font(font_semibold(14.5)).color(k.c.text_base)),
             )
             .child(
                 text(desc)
-                    .font(font_regular(13.0))
+                    .font(font_regular(12.5))
                     .color(k.c.text_muted)
                     .wrap(),
             );
@@ -1726,80 +2686,62 @@ fn view_test_setup(s: &AppState, k: &Kit) -> El {
         );
     }
 
-    let custom_controls = col()
+    let custom_controls = row()
         .gap(8.0)
-        .child(
-            row()
-                .gap(8.0)
-                .flex_wrap()
-                .center_y()
-                .child(chip_btn(
-                    format!("Bank: {}", s.test.custom_bank),
-                    &icons::DATABASE,
-                    false,
-                    k,
-                    |s: &mut AppState| {
-                        let ids = s.installed_bank_ids();
-                        let cur = ids
-                            .iter()
-                            .position(|(id, _)| *id == s.test.custom_bank)
-                            .unwrap_or(0);
-                        s.test.custom_bank = ids[(cur + 1) % ids.len().max(1)].0.clone();
-                        s.test.selected_preset = TestPreset::Custom;
-                    },
-                ))
-                .child(chip_btn(
-                    format!("Questions: {}", s.test.custom_count),
-                    &icons::LAYERS,
-                    false,
-                    k,
-                    |s: &mut AppState| {
-                        s.test.custom_count = match s.test.custom_count {
-                            10 => 20,
-                            20 => 30,
-                            30 => 36,
-                            36 => 50,
-                            _ => 10,
-                        };
-                        s.test.selected_preset = TestPreset::Custom;
-                    },
-                ))
-                .child(chip_btn(
-                    format!("Timer: {} min", s.test.custom_minutes),
-                    &icons::TIMER,
-                    false,
-                    k,
-                    |s: &mut AppState| {
-                        s.test.custom_minutes = match s.test.custom_minutes {
-                            10 => 15,
-                            15 => 20,
-                            20 => 30,
-                            30 => 40,
-                            _ => 10,
-                        };
-                        s.test.selected_preset = TestPreset::Custom;
-                    },
-                ))
-                .child(chip_btn(
-                    if s.test.custom_ordered {
-                        "Order: Easy to Hard".into()
-                    } else {
-                        "Order: Shuffled".into()
-                    },
-                    &icons::SPARKLES,
-                    s.test.custom_ordered,
-                    k,
-                    |s: &mut AppState| {
-                        s.test.custom_ordered = !s.test.custom_ordered;
-                        s.test.selected_preset = TestPreset::Custom;
-                    },
-                )),
-        );
+        .flex_wrap()
+        .center_y()
+        .child(chip_btn(
+            format!("Bank: {}", s.test.custom_bank),
+            &icons::DATABASE,
+            false,
+            k,
+            |s: &mut AppState| {
+                let ids = s.installed_bank_ids();
+                let cur = ids
+                    .iter()
+                    .position(|(id, _)| *id == s.test.custom_bank)
+                    .unwrap_or(0);
+                s.test.custom_bank = ids[(cur + 1) % ids.len().max(1)].0.clone();
+                s.test.selected_preset = TestPreset::Custom;
+            },
+        ))
+        .child(chip_btn(
+            format!("Questions: {}", s.test.custom_count),
+            &icons::LAYERS,
+            false,
+            k,
+            |s: &mut AppState| {
+                s.test.custom_count = match s.test.custom_count {
+                    10 => 15,
+                    15 => 24,
+                    24 => 36,
+                    _ => 10,
+                };
+                s.test.selected_preset = TestPreset::Custom;
+            },
+        ))
+        .child(chip_btn(
+            format!("Timer: {} min", s.test.custom_minutes),
+            &icons::TIMER,
+            false,
+            k,
+            |s: &mut AppState| {
+                s.test.custom_minutes = match s.test.custom_minutes {
+                    5 => 10,
+                    10 => 15,
+                    15 => 25,
+                    25 => 40,
+                    _ => 5,
+                };
+                s.test.selected_preset = TestPreset::Custom;
+            },
+        ));
 
     let can_start = match s.test.selected_preset {
         TestPreset::ApmStyle => has_sandia,
         TestPreset::MarsSprint => has_mars,
-        _ => !s.items.is_empty(),
+        TestPreset::SpatialSprint => has_rot,
+        _ => s.items.iter().any(|i| i.supports_timed_test()),
     };
 
     col()
@@ -1808,15 +2750,15 @@ fn view_test_setup(s: &AppState, k: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .padding(22.0)
-        .gap(14.0)
+        .gap(12.0)
         .scroll(ScrollSpec::default())
         .child(
-            text("Exam Simulation — Test Mode")
+            text("Timed Cognitive Batteries & Exam Simulation")
                 .font(font_bold(20.0))
                 .color(k.c.text_base),
         )
         .child(
-            text("Timed exam conditions with zero hints until submission. Navigate freely, mark items with M, toggle fullscreen with F, and receive a human-normed report afterward.")
+            text("Strict timed conditions with zero hints until submission, followed by a human-normed benchmark and item-by-item visual review.")
                 .font(font_regular(13.5))
                 .color(k.c.text_muted)
                 .wrap(),
@@ -1826,15 +2768,49 @@ fn view_test_setup(s: &AppState, k: &Kit) -> El {
                 .w_full()
                 .gap(12.0)
                 .child(preset_card(
+                    TestPreset::CognitiveDecathlon,
+                    "Cognitive Decathlon (12 items · 15:00)",
+                    "Cross-domain battery mixing Matrices, 3D Mental Rotation, RAT Word Insight, and Logic/Bayesian traps.",
+                    None,
+                ))
+                .child(preset_card(
+                    TestPreset::LogicBattery,
+                    "Rationality & Logic Battery (12 items · 12:00)",
+                    "6 CCOBRA human-normed syllogisms + 6 CRT, numeracy, and Bayesian base-rate traps.",
+                    None,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(preset_card(
+                    TestPreset::RatChallenge,
+                    "RAT Insight Challenge (15 items · 05:00)",
+                    "15 Bowden & Jung-Beeman 3-word Compound Remote Associates ordered easy to hard.",
+                    None,
+                ))
+                .child(preset_card(
+                    TestPreset::SpatialSprint,
+                    "3D Spatial Rotation Sprint (24 items · 05:00)",
+                    "Fast Shepard-Metzler 3D rotation challenge across 0°–150° disparities (requires 3D Rotation bank).",
+                    None,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(preset_card(
                     TestPreset::ApmStyle,
-                    "APM-Style Exam (36 items · 40:00)",
-                    "Mirrors Raven's APM Set II using 36 8-choice Sandia matrices ordered easy to hard across 1-Relation, 2-Relation, 3-Relation, and Logic (OR/AND/XOR).",
+                    "APM-Style Matrix Exam (36 items · 40:00)",
+                    "Mirrors Raven's APM Set II using 36 Sandia matrices (requires Sandia bank).",
                     None,
                 ))
                 .child(preset_card(
                     TestPreset::MarsSprint,
                     "MaRs-IB Standard Sprint (80 items · 08:00)",
-                    "Follows the published Chierchia et al. (2019) 8-minute MaRs-IB protocol across a parallel 80-item test form.",
+                    "Published Chierchia et al. (2019) 8-minute matrix sprint (requires MaRs-IB bank).",
                     Some(form_row),
                 )),
         )
@@ -1845,19 +2821,19 @@ fn view_test_setup(s: &AppState, k: &Kit) -> El {
                 .child(preset_card(
                     TestPreset::QuickDiag,
                     "Quick Diagnostic (12 items · 15:00)",
-                    "Short 12-item progressive test for quick benchmarking across your selected bank.",
+                    "12-item progressive benchmark across your selected bank.",
                     None,
                 ))
                 .child(preset_card(
                     TestPreset::Custom,
                     "Custom Exam",
-                    "Configure bank, question count, timer duration, and difficulty progression.",
+                    "Configure bank, item count, and timer duration.",
                     Some(custom_controls),
                 )),
         )
         .child(
             row().child(
-                Button::new("Start Timed Exam")
+                Button::new("Start Timed Session")
                     .icon(&icons::PLAY)
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::ExtraLarge)
@@ -1881,7 +2857,23 @@ fn view_test_running(s: &AppState, active: &ActiveTest, k: &Kit) -> El {
         k.c.text_base
     };
 
-    let answered = active.answers.iter().filter(|a| a.is_some()).count();
+    let answered = active
+        .item_indices
+        .iter()
+        .enumerate()
+        .filter(|&(i, &item_idx)| {
+            let txt = if i == active.current_idx
+                && matches!(
+                    s.items[item_idx].payload,
+                    QuestionPayload::WordInsight { .. }
+                ) {
+                active.word_edit.text.as_str()
+            } else {
+                active.text_answers[i].as_str()
+            };
+            AppState::is_test_item_answered(&s.items[item_idx], active.answers[i], txt)
+        })
+        .count();
     let total = active.item_indices.len();
     let cur = active.current_idx;
     let item = &s.items[active.item_indices[cur]];
@@ -1893,7 +2885,7 @@ fn view_test_running(s: &AppState, active: &ActiveTest, k: &Kit) -> El {
     if active.confirm_submit {
         submit_controls = submit_controls
             .child(
-                text(format!("{} unanswered!", total - answered))
+                text(format!("{} unanswered!", total.saturating_sub(answered)))
                     .font(font_semibold(12.5))
                     .color(Color::srgb(0xf59e0b)),
             )
@@ -1923,12 +2915,23 @@ fn view_test_running(s: &AppState, active: &ActiveTest, k: &Kit) -> El {
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut AppState| {
-                    let unanswered = if let TestPhase::Running(a) = &s.test.phase {
-                        a.answers.iter().any(|x| x.is_none())
+                    let has_unanswered = if let TestPhase::Running(a) = &s.test.phase {
+                        a.item_indices.iter().enumerate().any(|(i, &item_idx)| {
+                            let txt = if i == a.current_idx
+                                && matches!(
+                                    s.items[item_idx].payload,
+                                    QuestionPayload::WordInsight { .. }
+                                ) {
+                                a.word_edit.text.as_str()
+                            } else {
+                                a.text_answers[i].as_str()
+                            };
+                            !AppState::is_test_item_answered(&s.items[item_idx], a.answers[i], txt)
+                        })
                     } else {
                         false
                     };
-                    if unanswered {
+                    if has_unanswered {
                         if let TestPhase::Running(a) = &mut s.test.phase {
                             a.confirm_submit = true;
                         }
@@ -2002,7 +3005,7 @@ fn view_test_running(s: &AppState, active: &ActiveTest, k: &Kit) -> El {
                 .child(submit_controls),
         );
 
-    let main_col = col()
+    let mut main_col = col()
         .key("test-running-main")
         .grow(1.0)
         .min_w(0.0)
@@ -2010,72 +3013,143 @@ fn view_test_running(s: &AppState, active: &ActiveTest, k: &Kit) -> El {
         .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
-        .center_y()
         .scroll(ScrollSpec::default())
-        .child(matrix_view(
-            &s.textures,
-            item,
-            340.0,
-            OverlayMode::None,
-            k,
-        ))
-        .child(choice_grid_view(
-            &s.textures,
-            item,
-            active.answers[cur],
-            false,
-            false,
-            96.0,
-            AppState::test_pick,
-        ))
         .child(
             row()
-                .gap(10.0)
+                .gap(8.0)
                 .center_y()
+                .child(icon(domain_icon(item.domain), 16.0).color(k.c.icon_accent))
                 .child(
-                    Button::new("Previous")
-                        .icon(&icons::CHEVRON_LEFT)
-                        .control_size(ControlSize::Large)
-                        .disabled(cur == 0)
-                        .on_press(move |s: &mut AppState| {
-                            if cur > 0 {
-                                s.test_jump(cur - 1);
-                            }
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(if active.flagged[cur] {
-                        "Unflag (M)"
+                    text(format!("{} · {}", item.domain.label(), item.display_code))
+                        .font(font_semibold(14.0))
+                        .color(k.c.text_muted),
+                ),
+        );
+
+    match &item.payload {
+        QuestionPayload::Matrix {
+            matrix_image,
+            choices,
+            correct_index,
+        } => {
+            main_col = main_col
+                .child(matrix_view(&s.textures, matrix_image, 340.0, OverlayMode::None, k))
+                .child(choice_grid_view(
+                    &s.textures,
+                    &item.id,
+                    choices,
+                    *correct_index,
+                    active.answers[cur],
+                    false,
+                    false,
+                    96.0,
+                    AppState::test_pick,
+                ));
+        }
+        QuestionPayload::MentalRotation {
+            image_path,
+            angle_deg,
+            is_mirrored,
+        } => {
+            main_col = main_col.child(mental_rotation_view(
+                &s.textures,
+                image_path,
+                *angle_deg,
+                *is_mirrored,
+                active.answers[cur],
+                false,
+                false,
+                k,
+                AppState::test_pick,
+            ));
+        }
+        QuestionPayload::TextChoice {
+            prompt,
+            context_lines,
+            choices,
+            correct_index,
+            ..
+        } => {
+            main_col = main_col.child(text_choice_view(
+                &item.id,
+                prompt,
+                context_lines,
+                choices,
+                *correct_index,
+                active.answers[cur],
+                false,
+                false,
+                k,
+                AppState::test_pick,
+            ));
+        }
+        QuestionPayload::WordInsight { cues, .. } => {
+            main_col = main_col.child(word_insight_view(
+                cues,
+                &active.word_edit,
+                false,
+                k,
+                |s: &mut AppState| {
+                    if let TestPhase::Running(a) = &mut s.test.phase {
+                        &mut a.word_edit
                     } else {
-                        "Flag (M)"
-                    })
-                    .icon(&icons::FLAG)
+                        &mut s.learn.word_edit
+                    }
+                },
+                AppState::test_commit_word,
+            ));
+        }
+        _ => {}
+    }
+
+    main_col = main_col.child(
+        row()
+            .gap(10.0)
+            .center_y()
+            .child(
+                Button::new("Previous")
+                    .icon(&icons::CHEVRON_LEFT)
                     .control_size(ControlSize::Large)
-                    .variant(if active.flagged[cur] {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Neutral
-                    })
+                    .disabled(cur == 0)
                     .on_press(move |s: &mut AppState| {
-                        if let TestPhase::Running(a) = &mut s.test.phase {
-                            a.flagged[cur] = !a.flagged[cur];
+                        if cur > 0 {
+                            s.test_jump(cur - 1);
                         }
                     })
                     .build(k),
-                )
-                .child(
-                    Button::new("Next")
-                        .trailing_with(|c| icon(&icons::CHEVRON_RIGHT, 15.0).color(c))
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Large)
-                        .disabled(cur + 1 >= total)
-                        .on_press(move |s: &mut AppState| {
-                            s.test_jump(cur + 1);
-                        })
-                        .build(k),
-                ),
-        );
+            )
+            .child(
+                Button::new(if active.flagged[cur] {
+                    "Unflag (M)"
+                } else {
+                    "Flag (M)"
+                })
+                .icon(&icons::FLAG)
+                .control_size(ControlSize::Large)
+                .variant(if active.flagged[cur] {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(move |s: &mut AppState| {
+                    if let TestPhase::Running(a) = &mut s.test.phase {
+                        a.flagged[cur] = !a.flagged[cur];
+                    }
+                })
+                .build(k),
+            )
+            .child(
+                Button::new("Next")
+                    .trailing_with(|c| icon(&icons::CHEVRON_RIGHT, 15.0).color(c))
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Large)
+                    .disabled(cur + 1 >= total)
+                    .on_press(move |s: &mut AppState| {
+                        s.test_jump(cur + 1);
+                    })
+                    .build(k),
+            ),
+    );
 
     let mut nav_grid = col().gap(6.0);
     let cols = 5usize;
@@ -2088,7 +3162,12 @@ fn view_test_running(s: &AppState, active: &ActiveTest, k: &Kit) -> El {
                 break;
             }
             let is_cur = idx == cur;
-            let is_ans = active.answers[idx].is_some();
+            let it = &s.items[active.item_indices[idx]];
+            let is_ans = AppState::is_test_item_answered(
+                it,
+                active.answers[idx],
+                &active.text_answers[idx],
+            );
             let is_flg = active.flagged[idx];
             let bg = if is_cur {
                 Color::srgb(0x3b82f6)
@@ -2165,26 +3244,12 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
     let pct = fin.correct_count as f32 / total as f32 * 100.0;
     let elapsed_s = fin.total_elapsed_ms as f64 / 1000.0;
     let avg_s = elapsed_s / total as f64;
-    let mut solved_rts: Vec<u64> = fin
-        .item_elapsed_ms
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| fin.answers[*i].is_some())
-        .map(|(_, &ms)| ms)
-        .collect();
-    if solved_rts.is_empty() {
-        solved_rts = fin.item_elapsed_ms.clone();
-    }
-    solved_rts.sort_unstable();
-    let median_s = if solved_rts.is_empty() {
+    let mut rts = fin.item_elapsed_ms.clone();
+    rts.sort_unstable();
+    let median_s = if rts.is_empty() {
         0.0
     } else {
-        let mid = solved_rts.len() / 2;
-        if solved_rts.len() % 2 == 1 {
-            solved_rts[mid] as f64 / 1000.0
-        } else {
-            (solved_rts[mid - 1] + solved_rts[mid]) as f64 / 2000.0
-        }
+        rts[rts.len() / 2] as f64 / 1000.0
     };
 
     let mut by_rule: HashMap<String, (usize, usize, u64)> = HashMap::new();
@@ -2192,7 +3257,7 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
         let it = &s.items[item_idx];
         let entry = by_rule.entry(it.rule_category.clone()).or_insert((0, 0, 0));
         entry.0 += 1;
-        if fin.answers[i] == Some(it.correct_index) {
+        if fin.item_correct[i] {
             entry.1 += 1;
         }
         entry.2 += fin.item_elapsed_ms[i];
@@ -2244,7 +3309,7 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
 
     let mut rule_card = card_frame(k).w_full();
     let mut r_hdr = row().w_full().justify_between().center_y().child(
-        text("Rule-Type Breakdown")
+        text("Skill Breakdown")
             .font(font_semibold(14.5))
             .color(k.c.text_base),
     );
@@ -2272,11 +3337,7 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
                 .justify_between()
                 .py(4.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-                .child(
-                    text(cat.clone())
-                        .font(font_medium(13.0))
-                        .color(k.c.text_base),
-                )
+                .child(text(cat.clone()).font(font_medium(13.0)).color(k.c.text_base))
                 .child(
                     text(format!("{} / {}  ({:.0}%)  |  {:.1}s avg", cor, tot, acc, avg))
                         .font(font_regular(12.5))
@@ -2287,17 +3348,13 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
 
     let mut strip = row().gap(6.0).flex_wrap();
     for i in 0..fin.item_indices.len() {
-        let it = &s.items[fin.item_indices[i]];
-        let ans = fin.answers[i];
         let is_cur = i == fin.review_idx;
         let bg = if is_cur {
             Color::srgb(0x3b82f6)
-        } else if ans == Some(it.correct_index) {
+        } else if fin.item_correct[i] {
             Color::srgb(0x16a34a)
-        } else if ans.is_some() {
-            Color::srgb(0xdc2626)
         } else {
-            Color::srgb(0x64748b)
+            Color::srgb(0xdc2626)
         };
         strip = strip.child(
             el().key(format!("rev-{}", i))
@@ -2334,7 +3391,7 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
                         .color(k.c.text_base),
                 )
                 .child(
-                    Button::new("Start Another Exam")
+                    Button::new("Start Another Session")
                         .icon(&icons::ROTATE_CCW)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Large)
@@ -2397,37 +3454,104 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
     if let Some(&item_idx) = fin.item_indices.get(fin.review_idx) {
         let item = &s.items[item_idx];
         let sel = fin.answers[fin.review_idx];
-        let mut ov_bar = row().gap(6.0).flex_wrap().center_y();
-        for &ov in OverlayMode::all() {
-            ov_bar = ov_bar.child(
-                Button::new(ov.label())
-                    .icon(ov.icon())
-                    .control_size(ControlSize::Small)
-                    .variant(if fin.review_overlay == ov {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .on_press(move |s: &mut AppState| {
-                        if let TestPhase::Finished(f) = &mut s.test.phase {
-                            f.review_overlay = ov;
-                        }
-                    })
-                    .build(k),
-            );
-        }
-        let suggested = OverlayMode::suggested_for(item);
-        ov_bar = ov_bar.child(
-            Button::new("Auto-Axis")
-                .icon(&icons::SPARKLES)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| {
-                    if let TestPhase::Finished(f) = &mut s.test.phase {
-                        f.review_overlay = suggested;
-                    }
-                })
-                .build(k),
+        let mut left_rev = col().w(500.0).gap(10.0).child(
+            text(format!(
+                "Q{} · {} · Your RT: {:.1}s",
+                fin.review_idx + 1,
+                item.display_code,
+                fin.item_elapsed_ms[fin.review_idx] as f64 / 1000.0
+            ))
+            .font(font_semibold(14.0))
+            .color(k.c.text_base),
         );
+
+        match &item.payload {
+            QuestionPayload::Matrix {
+                matrix_image,
+                choices,
+                correct_index,
+            } => {
+                left_rev = left_rev
+                    .child(matrix_view(&s.textures, matrix_image, 300.0, fin.review_overlay, k))
+                    .child(choice_grid_view::<AppState>(
+                        &s.textures,
+                        &item.id,
+                        choices,
+                        *correct_index,
+                        sel,
+                        true,
+                        true,
+                        84.0,
+                        |_, _| {},
+                    ));
+            }
+            QuestionPayload::MentalRotation {
+                image_path,
+                angle_deg,
+                is_mirrored,
+            } => {
+                left_rev = left_rev.child(mental_rotation_view::<AppState>(
+                    &s.textures,
+                    image_path,
+                    *angle_deg,
+                    *is_mirrored,
+                    sel,
+                    true,
+                    true,
+                    k,
+                    |_, _| {},
+                ));
+            }
+            QuestionPayload::TextChoice {
+                prompt,
+                context_lines,
+                choices,
+                correct_index,
+                ..
+            } => {
+                left_rev = left_rev.child(text_choice_view::<AppState>(
+                    &item.id,
+                    prompt,
+                    context_lines,
+                    choices,
+                    *correct_index,
+                    sel,
+                    true,
+                    true,
+                    k,
+                    |_, _| {},
+                ));
+            }
+            QuestionPayload::WordInsight { cues, .. } => {
+                let typed = fin
+                    .text_answers
+                    .get(fin.review_idx)
+                    .cloned()
+                    .unwrap_or_default();
+                left_rev = left_rev.child(
+                    card_frame(k)
+                        .child(
+                            text(format!(
+                                "Cues: {} / {} / {}",
+                                cues[0].to_uppercase(),
+                                cues[1].to_uppercase(),
+                                cues[2].to_uppercase()
+                            ))
+                            .font(font_bold(15.0))
+                            .color(k.c.text_base),
+                        )
+                        .child(
+                            text(format!(
+                                "Your answer: {}",
+                                if typed.is_empty() { "(blank)" } else { &typed }
+                            ))
+                            .font(font_medium(13.0))
+                            .color(k.c.text_muted),
+                        ),
+                );
+            }
+            _ => {}
+        }
 
         let diff_ref = fin
             .cached_diff
@@ -2435,48 +3559,21 @@ fn view_test_finished(s: &AppState, fin: &FinishedTest, k: &Kit) -> El {
             .filter(|(id, _, _)| id == &item.id)
             .map(|(_, _, d)| d);
 
-        let review_split = row()
-            .w_full()
-            .gap(16.0)
-            .child(
-                col()
-                    .w(470.0)
-                    .gap(10.0)
-                    .child(
-                        text(format!(
-                            "Q{} · {} · Your RT: {:.1}s",
-                            fin.review_idx + 1,
-                            item.display_code,
-                            fin.item_elapsed_ms[fin.review_idx] as f64 / 1000.0
-                        ))
-                        .font(font_semibold(14.0))
-                        .color(k.c.text_base),
-                    )
-                    .child(ov_bar)
-                    .child(matrix_view(&s.textures, item, 300.0, fin.review_overlay, k))
-                    .child(choice_grid_view::<AppState>(
-                        &s.textures,
-                        item,
-                        sel,
-                        true,
-                        true,
-                        84.0,
-                        |_, _| {},
-                    )),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(explanation_panel_view(
-                        &s.textures,
-                        item,
-                        sel,
-                        Some(fin.item_elapsed_ms[fin.review_idx]),
-                        diff_ref,
-                        k,
-                    )),
-            );
+        let review_split = row().w_full().gap(16.0).child(left_rev).child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(explanation_panel_view(
+                    &s.textures,
+                    item,
+                    sel,
+                    Some(fin.item_correct[fin.review_idx]),
+                    Some(fin.item_elapsed_ms[fin.review_idx]),
+                    diff_ref,
+                    None,
+                    k,
+                )),
+        );
         root = root.child(review_split);
     }
 
@@ -2490,6 +3587,29 @@ fn view_analytics(s: &AppState, k: &Kit) -> El {
     } else {
         0.0
     };
+
+    let mut dom_chips = row().gap(6.0).flex_wrap().center_y().child(chip_btn(
+        "All Domains".into(),
+        &icons::SPARKLES,
+        s.analytics_domain.is_none(),
+        k,
+        |s: &mut AppState| {
+            s.analytics_domain = None;
+            s.refresh_analytics();
+        },
+    ));
+    for &dom in CognitiveDomain::all() {
+        dom_chips = dom_chips.child(chip_btn(
+            dom.short_label().into(),
+            domain_icon(dom),
+            s.analytics_domain == Some(dom),
+            k,
+            move |s: &mut AppState| {
+                s.analytics_domain = Some(dom);
+                s.refresh_analytics();
+            },
+        ));
+    }
 
     let mut header_actions = row().gap(8.0).center_y();
     if !s.missed_ids.is_empty() {
@@ -2525,13 +3645,58 @@ fn view_analytics(s: &AppState, k: &Kit) -> El {
             .child(text(sub).font(font_regular(12.0)).color(k.c.text_muted))
     };
 
+    let mut domain_cards = row().w_full().gap(10.0).flex_wrap();
+    for &dom in CognitiveDomain::all() {
+        let ds = s.domain_stats.iter().find(|d| d.domain == dom.id());
+        let (attempts, pct, avg_s, mastered) = match ds {
+            Some(d) => (d.attempts, d.accuracy() * 100.0, d.avg_ms / 1000.0, d.unique_mastered),
+            None => (0, 0.0, 0.0, 0),
+        };
+        domain_cards = domain_cards.child(
+            card_frame(k)
+                .w(192.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(domain_icon(dom), 15.0).color(k.c.icon_accent))
+                        .child(
+                            text(dom.short_label())
+                                .font(font_semibold(13.5))
+                                .color(k.c.text_base),
+                        ),
+                )
+                .child(
+                    text(if attempts > 0 {
+                        format!("{:.0}%", pct)
+                    } else {
+                        "--".into()
+                    })
+                    .font(font_bold(20.0))
+                    .color(k.c.text_base),
+                )
+                .child(
+                    text(format!("{} tries · {} mastered · {:.1}s", attempts, mastered, avg_s))
+                        .font(font_regular(11.5))
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new("Drill")
+                        .icon(&icons::TARGET)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.jump_to_drill_domain(dom))
+                        .build(k),
+                ),
+        );
+    }
+
     let mut rule_bars = card_frame(k).w_full().child(
         row()
             .gap(8.0)
             .center_y()
             .child(icon(&icons::CHART, 16.0).color(k.c.icon_accent))
             .child(
-                text("Accuracy & Speed by Rule Category (Weakest First)")
+                text("Accuracy & Speed by Skill Category (Weakest First)")
                     .font(font_semibold(14.5))
                     .color(k.c.text_base),
             ),
@@ -2539,7 +3704,7 @@ fn view_analytics(s: &AppState, k: &Kit) -> El {
 
     if s.rule_stats.is_empty() {
         rule_bars = rule_bars.child(
-            text("Complete items in Learn or Test Mode to populate per-rule mastery analytics.")
+            text("Complete items in Learn or Test Mode to populate skill mastery analytics.")
                 .font(font_regular(13.0))
                 .color(k.c.text_muted),
         );
@@ -2566,7 +3731,7 @@ fn view_analytics(s: &AppState, k: &Kit) -> El {
                         text(rs.rule_category.clone())
                             .font(font_medium(13.0))
                             .color(k.c.text_base)
-                            .w(210.0),
+                            .w(230.0),
                     )
                     .child(
                         el().w(240.0)
@@ -2604,7 +3769,7 @@ fn view_analytics(s: &AppState, k: &Kit) -> El {
             .center_y()
             .child(icon(&icons::TIMER, 16.0).color(k.c.icon_accent))
             .child(
-                text("Test Mode History vs. Human Norm Baseline")
+                text("Timed Session History vs. Human Norm Baseline")
                     .font(font_semibold(14.5))
                     .color(k.c.text_base),
             ),
@@ -2612,7 +3777,7 @@ fn view_analytics(s: &AppState, k: &Kit) -> El {
 
     if s.test_sessions.is_empty() {
         sessions_card = sessions_card.child(
-            text("No completed exams yet. Take a timed test in Test Mode to track your trend.")
+            text("No completed timed sessions yet.")
                 .font(font_regular(13.0))
                 .color(k.c.text_muted),
         );
@@ -2668,12 +3833,13 @@ fn view_analytics(s: &AppState, k: &Kit) -> El {
                 .justify_between()
                 .center_y()
                 .child(
-                    text("Progress & Rule Mastery Analytics")
+                    text("Cross-Domain Cognitive Analytics")
                         .font(font_bold(20.0))
                         .color(k.c.text_base),
                 )
                 .child(header_actions),
         )
+        .child(dom_chips)
         .child(
             row()
                 .w_full()
@@ -2699,12 +3865,48 @@ fn view_analytics(s: &AppState, k: &Kit) -> El {
                     format!("{} in missed queue", s.missed_ids.len()),
                 )),
         )
+        .child(domain_cards)
         .child(rule_bars)
         .child(sessions_card)
 }
 
 fn view_banks(s: &AppState, k: &Kit) -> El {
     let downloading = s.download_rx.is_some();
+    let missing_dl_count = s
+        .banks
+        .iter()
+        .filter(|b| b.downloadable && !b.installed)
+        .count();
+
+    let mut top_actions = row().gap(8.0).center_y();
+    top_actions = top_actions
+        .child(
+            Button::new(if missing_dl_count > 0 {
+                format!("Download All Missing Banks ({})", missing_dl_count)
+            } else {
+                "All Open-Science Banks Installed".into()
+            })
+            .icon(&icons::DOWNLOAD)
+            .variant(ButtonVariant::Contrast)
+            .disabled(downloading || missing_dl_count == 0)
+            .on_press(|s: &mut AppState| {
+                let (tx, rx) = mpsc::channel();
+                s.download_rx = Some(rx);
+                s.bank_status_msg = Some((
+                    false,
+                    "Starting 1-click download of all missing open-science banks...".into(),
+                ));
+                std::thread::spawn(move || banks::download_all_missing_banks(tx));
+            })
+            .build(k),
+        )
+        .child(
+            Button::new("Reload From Disk")
+                .icon(&icons::REFRESH)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.reload_banks())
+                .build(k),
+        );
 
     let mut root = col()
         .key("banks-view")
@@ -2724,13 +3926,7 @@ fn view_banks(s: &AppState, k: &Kit) -> El {
                         .font(font_bold(20.0))
                         .color(k.c.text_base),
                 )
-                .child(
-                    Button::new("Reload From Disk")
-                        .icon(&icons::REFRESH)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut AppState| s.reload_banks())
-                        .build(k),
-                ),
+                .child(top_actions),
         )
         .child(
             text(format!("Local data directory: {}", banks::banks_dir().display()))
@@ -2749,7 +3945,9 @@ fn view_banks(s: &AppState, k: &Kit) -> El {
                 .radius(8.0)
                 .fill(st.bg)
                 .border(1.2, st.border)
-                .child(icon(if *is_err { &icons::X_MARK } else { &icons::CHECK }, 15.0).color(st.fg))
+                .child(
+                    icon(if *is_err { &icons::X_MARK } else { &icons::CHECK }, 15.0).color(st.fg),
+                )
                 .child(text(msg.clone()).font(font_medium(13.0)).color(st.fg).wrap()),
         );
     }
@@ -2799,7 +3997,7 @@ fn view_banks(s: &AppState, k: &Kit) -> El {
                     .center_y()
                     .child(icon(&icons::BRAIN, 16.0).color(k.c.icon_accent))
                     .child(
-                        text("App Icon (Simple Brain)")
+                        text("App Icon")
                             .font(font_semibold(14.5))
                             .color(k.c.text_base),
                     ),
@@ -2814,10 +4012,24 @@ fn view_banks(s: &AppState, k: &Kit) -> El {
             .center_y()
             .gap(10.0)
             .child(
-                text(bank.name.clone())
-                    .font(font_semibold(15.0))
-                    .color(k.c.text_base),
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(domain_icon(bank.domain), 15.0).color(k.c.icon_accent))
+                    .child(
+                        text(bank.name.clone())
+                            .font(font_semibold(14.5))
+                            .color(k.c.text_base),
+                    ),
             );
+
+        let badge_text = if bank.built_in {
+            format!("Built-in Ready · {} items", bank.item_count)
+        } else if bank.installed {
+            format!("Installed · {} items", bank.item_count)
+        } else {
+            format!("Not Installed ({})", bank.size_hint)
+        };
 
         let mut right = row().gap(8.0).center_y().child(
             el().px(8.0)
@@ -2829,57 +4041,98 @@ fn view_banks(s: &AppState, k: &Kit) -> El {
                     k.c.warning.bg
                 })
                 .child(
-                    text(if bank.installed {
-                        format!("Installed · {} items", bank.item_count)
-                    } else {
-                        "Not Installed".into()
-                    })
-                    .font(font_semibold(12.0))
-                    .color(if bank.installed {
-                        k.c.success.fg
-                    } else {
-                        k.c.warning.fg
-                    }),
+                    text(badge_text)
+                        .font(font_semibold(12.0))
+                        .color(if bank.installed {
+                            k.c.success.fg
+                        } else {
+                            k.c.warning.fg
+                        }),
                 ),
         );
 
-        if bank.id == "sandia" {
-            let lbl = if bank.installed {
-                "Re-download Sandia"
-            } else {
-                "Download Sandia (11.5 MB)"
-            };
-            right = right.child(
-                Button::new(lbl)
-                    .icon(&icons::DOWNLOAD)
-                    .disabled(downloading)
-                    .on_press(|s: &mut AppState| {
-                        let (tx, rx) = mpsc::channel();
-                        s.download_rx = Some(rx);
-                        s.bank_status_msg =
-                            Some((false, "Starting Sandia Matrices download...".into()));
-                        std::thread::spawn(move || banks::download_sandia_bank(tx));
-                    })
-                    .build(k),
-            );
-        } else if bank.id == "mars_ib" {
-            let lbl = if bank.installed {
-                "Re-download MaRs-IB"
-            } else {
-                "Download MaRs-IB (3 Forms)"
-            };
-            right = right.child(
-                Button::new(lbl)
-                    .icon(&icons::DOWNLOAD)
-                    .disabled(downloading)
-                    .on_press(|s: &mut AppState| {
-                        let (tx, rx) = mpsc::channel();
-                        s.download_rx = Some(rx);
-                        s.bank_status_msg = Some((false, "Starting MaRs-IB download...".into()));
-                        std::thread::spawn(move || banks::download_mars_ib_bank(tx));
-                    })
-                    .build(k),
-            );
+        match bank.id.as_str() {
+            "arc_agi" => {
+                let lbl = if bank.installed {
+                    "Re-download ARC-AGI"
+                } else {
+                    "Download ARC-AGI (~1.5 MB)"
+                };
+                right = right.child(
+                    Button::new(lbl)
+                        .icon(&icons::DOWNLOAD)
+                        .disabled(downloading)
+                        .on_press(|s: &mut AppState| {
+                            let (tx, rx) = mpsc::channel();
+                            s.download_rx = Some(rx);
+                            s.bank_status_msg = Some((false, "Starting ARC-AGI download...".into()));
+                            std::thread::spawn(move || banks::download_arc_agi_bank(tx));
+                        })
+                        .build(k),
+                );
+            }
+            "mental_rotation" => {
+                let lbl = if bank.installed {
+                    "Re-download 3D Rotation"
+                } else {
+                    "Download 3D Rotation (~30 MB)"
+                };
+                right = right.child(
+                    Button::new(lbl)
+                        .icon(&icons::DOWNLOAD)
+                        .disabled(downloading)
+                        .on_press(|s: &mut AppState| {
+                            let (tx, rx) = mpsc::channel();
+                            s.download_rx = Some(rx);
+                            s.bank_status_msg = Some((
+                                false,
+                                "Starting Ganis & Kievit 3D Mental Rotation download...".into(),
+                            ));
+                            std::thread::spawn(move || banks::download_mental_rotation_bank(tx));
+                        })
+                        .build(k),
+                );
+            }
+            "sandia" => {
+                let lbl = if bank.installed {
+                    "Re-download Sandia"
+                } else {
+                    "Download Sandia (~11.5 MB)"
+                };
+                right = right.child(
+                    Button::new(lbl)
+                        .icon(&icons::DOWNLOAD)
+                        .disabled(downloading)
+                        .on_press(|s: &mut AppState| {
+                            let (tx, rx) = mpsc::channel();
+                            s.download_rx = Some(rx);
+                            s.bank_status_msg =
+                                Some((false, "Starting Sandia Matrices download...".into()));
+                            std::thread::spawn(move || banks::download_sandia_bank(tx));
+                        })
+                        .build(k),
+                );
+            }
+            "mars_ib" => {
+                let lbl = if bank.installed {
+                    "Re-download MaRs-IB"
+                } else {
+                    "Download MaRs-IB (~15 MB)"
+                };
+                right = right.child(
+                    Button::new(lbl)
+                        .icon(&icons::DOWNLOAD)
+                        .disabled(downloading)
+                        .on_press(|s: &mut AppState| {
+                            let (tx, rx) = mpsc::channel();
+                            s.download_rx = Some(rx);
+                            s.bank_status_msg = Some((false, "Starting MaRs-IB download...".into()));
+                            std::thread::spawn(move || banks::download_mars_ib_bank(tx));
+                        })
+                        .build(k),
+                );
+            }
+            _ => {}
         }
 
         header = header.child(right);
@@ -2893,7 +4146,7 @@ fn view_banks(s: &AppState, k: &Kit) -> El {
                     .wrap(),
             )
             .child(
-                text(format!("License: {}", bank.license))
+                text(format!("Domain: {}  |  License: {}", bank.domain.label(), bank.license))
                     .font(font_regular(12.0))
                     .color(k.c.text_muted),
             );
@@ -2929,7 +4182,7 @@ fn view_banks(s: &AppState, k: &Kit) -> El {
                 ),
         )
         .child(
-            text("ICAR Matrix Reasoning (PsychArchives) requires academic affiliation under a Scientific Use License. If you hold local ICAR files or a custom JSON+image pack, import it below:")
+            text("If you hold local ICAR files, ARC-AGI zips, or custom JSON+image packs, import them below:")
                 .font(font_regular(12.5))
                 .color(k.c.text_muted)
                 .wrap(),

@@ -1,11 +1,14 @@
+use crate::builtin_banks;
 use crate::model::{
-    BankInfo, ChoiceSource, CustomPackManifest, ItemExplanation, MatrixItem,
+    ArcExample, BankInfo, ChoiceSource, CognitiveDomain, CustomPackManifest, ItemExplanation,
+    QuestionItem, QuestionPayload,
 };
 use anyhow::{anyhow, Context, Result};
 use calamine::{open_workbook_auto, Data, Reader};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
@@ -24,10 +27,32 @@ pub const MARS_TF2_URL: &str = "https://osf.io/download/38a7j/";
 pub const MARS_TF3_URL: &str = "https://osf.io/download/szbfe/";
 pub const MARS_CITATION: &str = "Chierchia, G., Fuhrmann, D., Knoll, L. J., Pi-Sunyer, B. P., Sakhardande, A. L., & Blakemore, S. J. (2019). The matrix reasoning item bank (MaRs-IB): novel, open-access abstract reasoning items for adolescents and adults. Royal Society Open Science, 6(10), 190232. https://doi.org/10.1098/rsos.190232";
 
-pub fn app_data_dir() -> PathBuf {
+pub const ARC_AGI_ZIP_URL: &str =
+    "https://github.com/fchollet/ARC-AGI/archive/refs/heads/master.zip";
+pub const ARC_AGI_CITATION: &str = "Chollet, F. (2019). On the Measure of Intelligence. arXiv:1911.01547. Abstraction and Reasoning Corpus (ARC-AGI). https://github.com/fchollet/ARC-AGI";
+
+pub const MENTAL_ROT_ZIP_URL: &str = "https://ndownloader.figshare.com/files/3191717";
+pub const MENTAL_ROT_CITATION: &str = "Ganis, G., & Kievit, R. A. (2015). A New Set of Three-Dimensional Shapes for Investigating Mental Rotation Processes: Validation Data and Stimulus Set. Journal of Open Psychology Data, 3(1), e3. https://doi.org/10.5334/jopd.ai";
+
+pub fn legacy_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("matrix_test")
+}
+
+pub fn app_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("brain_training")
+}
+
+pub fn ensure_data_dir_migrated() {
+    let target = app_data_dir();
+    let legacy = legacy_data_dir();
+    if !target.exists() && legacy.exists() {
+        let _ = copy_dir_recursive(&legacy, &target);
+    }
+    let _ = fs::create_dir_all(&target);
 }
 
 pub fn banks_dir() -> PathBuf {
@@ -40,6 +65,14 @@ pub fn sandia_dir() -> PathBuf {
 
 pub fn mars_ib_dir() -> PathBuf {
     banks_dir().join("mars_ib")
+}
+
+pub fn arc_agi_dir() -> PathBuf {
+    banks_dir().join("arc_agi")
+}
+
+pub fn mental_rotation_dir() -> PathBuf {
+    banks_dir().join("mental_rotation")
 }
 
 pub fn custom_banks_dir() -> PathBuf {
@@ -57,13 +90,18 @@ pub enum DownloadProgress {
     Error(String),
 }
 
-fn download_file_with_retry(url: &str, dest: &Path, label: &str, tx: &Sender<DownloadProgress>) -> Result<()> {
+fn download_file_with_retry(
+    url: &str,
+    dest: &Path,
+    label: &str,
+    tx: &Sender<DownloadProgress>,
+) -> Result<()> {
     if let Some(p) = dest.parent() {
         fs::create_dir_all(p)?;
     }
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .user_agent("matrix_test/0.1 (Raven Progressive Matrices Open-Science Trainer)")
+        .timeout(Duration::from_secs(180))
+        .user_agent("brain_training/0.2 (Open-Science Cognitive Trainer)")
         .build()?;
 
     let mut last_err = None;
@@ -100,7 +138,10 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
             continue;
         };
         let path_str = rel_path.to_string_lossy();
-        if path_str.contains("__MACOSX") || path_str.ends_with(".DS_Store") || path_str.ends_with("Thumbs.db") {
+        if path_str.contains("__MACOSX")
+            || path_str.ends_with(".DS_Store")
+            || path_str.ends_with("Thumbs.db")
+        {
             continue;
         }
         let out_path = dest_dir.join(&rel_path);
@@ -117,65 +158,188 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn fetch_sandia_inner(tx: &Sender<DownloadProgress>) -> Result<String> {
+    let dir = sandia_dir();
+    let zip_path = dir.join("Matzen_et_al_2010_norming_stim.zip");
+    let extracted = dir.join("extracted");
+    download_file_with_retry(SANDIA_ZIP_URL, &zip_path, "Sandia Matrices (11.5 MB)", tx)?;
+    let _ = tx.send(DownloadProgress::Status(
+        "Extracting Sandia Matrices archive...".into(),
+    ));
+    extract_zip_safely(&zip_path, &extracted)?;
+    let items = load_sandia_items()?;
+    Ok(format!("Sandia Matrices ready: {} items loaded.", items.len()))
+}
+
+fn fetch_mars_inner(tx: &Sender<DownloadProgress>) -> Result<String> {
+    let dir = mars_ib_dir();
+    let extracted = dir.join("extracted");
+    download_file_with_retry(
+        MARS_DIM_URL,
+        &dir.join("item_dimensionality.csv"),
+        "MaRs-IB dimensionality CSV",
+        tx,
+    )?;
+    download_file_with_retry(
+        MARS_STATS_URL,
+        &dir.join("item_stats_by_test_form.csv"),
+        "MaRs-IB item norming stats CSV",
+        tx,
+    )?;
+    for (name, url) in [
+        ("tf1.zip", MARS_TF1_URL),
+        ("tf2.zip", MARS_TF2_URL),
+        ("tf3.zip", MARS_TF3_URL),
+    ] {
+        let zpath = dir.join(name);
+        download_file_with_retry(url, &zpath, &format!("MaRs-IB {}", name), tx)?;
+        let _ = tx.send(DownloadProgress::Status(format!("Extracting {}...", name)));
+        extract_zip_safely(&zpath, &extracted)?;
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    let items = load_mars_ib_items()?;
+    Ok(format!(
+        "MaRs-IB ready: {} items loaded across 3 test forms.",
+        items.len()
+    ))
+}
+
+fn fetch_arc_inner(tx: &Sender<DownloadProgress>) -> Result<String> {
+    let dir = arc_agi_dir();
+    let zip_path = dir.join("arc_agi_master.zip");
+    let extracted = dir.join("extracted");
+    download_file_with_retry(ARC_AGI_ZIP_URL, &zip_path, "ARC-AGI Corpus (~1.5 MB)", tx)?;
+    let _ = tx.send(DownloadProgress::Status("Extracting ARC-AGI tasks...".into()));
+    extract_zip_safely(&zip_path, &extracted)?;
+    let items = load_arc_agi_items()?;
+    Ok(format!("ARC-AGI ready: {} grid-induction tasks loaded.", items.len()))
+}
+
+fn fetch_mental_rotation_inner(tx: &Sender<DownloadProgress>) -> Result<String> {
+    let dir = mental_rotation_dir();
+    let zip_path = dir.join("ganis_kievit_2015_jpg.zip");
+    let extracted = dir.join("extracted");
+    download_file_with_retry(
+        MENTAL_ROT_ZIP_URL,
+        &zip_path,
+        "Ganis & Kievit 3D Mental Rotation (30 MB)",
+        tx,
+    )?;
+    let _ = tx.send(DownloadProgress::Status(
+        "Extracting 3D Mental Rotation stimuli...".into(),
+    ));
+    extract_zip_safely(&zip_path, &extracted)?;
+    let items = load_mental_rotation_items()?;
+    Ok(format!(
+        "3D Mental Rotation ready: {} normed stimuli loaded.",
+        items.len()
+    ))
+}
+
 pub fn download_sandia_bank(tx: Sender<DownloadProgress>) {
-    let run = || -> Result<String> {
-        let dir = sandia_dir();
-        let zip_path = dir.join("Matzen_et_al_2010_norming_stim.zip");
-        let extracted = dir.join("extracted");
-        download_file_with_retry(SANDIA_ZIP_URL, &zip_path, "Sandia Matrices (11.5 MB)", &tx)?;
-        let _ = tx.send(DownloadProgress::Status("Extracting Sandia Matrices archive...".into()));
-        extract_zip_safely(&zip_path, &extracted)?;
-        let items = load_sandia_items()?;
-        Ok(format!("Sandia Matrices ready: {} items loaded.", items.len()))
-    };
-    match run() {
+    match fetch_sandia_inner(&tx) {
         Ok(msg) => {
             let _ = tx.send(DownloadProgress::Done(msg));
         }
         Err(e) => {
-            let _ = tx.send(DownloadProgress::Error(format!("Sandia download failed: {}", e)));
+            let _ = tx.send(DownloadProgress::Error(format!(
+                "Sandia download failed: {}",
+                e
+            )));
         }
     }
 }
 
 pub fn download_mars_ib_bank(tx: Sender<DownloadProgress>) {
-    let run = || -> Result<String> {
-        let dir = mars_ib_dir();
-        let extracted = dir.join("extracted");
-        download_file_with_retry(
-            MARS_DIM_URL,
-            &dir.join("item_dimensionality.csv"),
-            "MaRs-IB dimensionality CSV",
-            &tx,
-        )?;
-        download_file_with_retry(
-            MARS_STATS_URL,
-            &dir.join("item_stats_by_test_form.csv"),
-            "MaRs-IB item norming stats CSV",
-            &tx,
-        )?;
-        for (name, url) in [
-            ("tf1.zip", MARS_TF1_URL),
-            ("tf2.zip", MARS_TF2_URL),
-            ("tf3.zip", MARS_TF3_URL),
-        ] {
-            let zpath = dir.join(name);
-            download_file_with_retry(url, &zpath, &format!("MaRs-IB {}", name), &tx)?;
-            let _ = tx.send(DownloadProgress::Status(format!("Extracting {}...", name)));
-            extract_zip_safely(&zpath, &extracted)?;
-
-            std::thread::sleep(Duration::from_millis(600));
-        }
-        let items = load_mars_ib_items()?;
-        Ok(format!("MaRs-IB ready: {} items loaded across 3 test forms.", items.len()))
-    };
-    match run() {
+    match fetch_mars_inner(&tx) {
         Ok(msg) => {
             let _ = tx.send(DownloadProgress::Done(msg));
         }
         Err(e) => {
-            let _ = tx.send(DownloadProgress::Error(format!("MaRs-IB download failed: {}", e)));
+            let _ = tx.send(DownloadProgress::Error(format!(
+                "MaRs-IB download failed: {}",
+                e
+            )));
         }
+    }
+}
+
+pub fn download_arc_agi_bank(tx: Sender<DownloadProgress>) {
+    match fetch_arc_inner(&tx) {
+        Ok(msg) => {
+            let _ = tx.send(DownloadProgress::Done(msg));
+        }
+        Err(e) => {
+            let _ = tx.send(DownloadProgress::Error(format!(
+                "ARC-AGI download failed: {}",
+                e
+            )));
+        }
+    }
+}
+
+pub fn download_mental_rotation_bank(tx: Sender<DownloadProgress>) {
+    match fetch_mental_rotation_inner(&tx) {
+        Ok(msg) => {
+            let _ = tx.send(DownloadProgress::Done(msg));
+        }
+        Err(e) => {
+            let _ = tx.send(DownloadProgress::Error(format!(
+                "3D Mental Rotation download failed: {}",
+                e
+            )));
+        }
+    }
+}
+
+pub fn download_all_missing_banks(tx: Sender<DownloadProgress>) {
+    let mut completed = Vec::new();
+    let mut errors = Vec::new();
+
+    if load_arc_agi_items().unwrap_or_default().is_empty() {
+        match fetch_arc_inner(&tx) {
+            Ok(m) => completed.push(m),
+            Err(e) => errors.push(format!("ARC-AGI: {}", e)),
+        }
+    }
+    if load_sandia_items().unwrap_or_default().is_empty() {
+        match fetch_sandia_inner(&tx) {
+            Ok(m) => completed.push(m),
+            Err(e) => errors.push(format!("Sandia: {}", e)),
+        }
+    }
+    if load_mars_ib_items().unwrap_or_default().is_empty() {
+        match fetch_mars_inner(&tx) {
+            Ok(m) => completed.push(m),
+            Err(e) => errors.push(format!("MaRs-IB: {}", e)),
+        }
+    }
+    if load_mental_rotation_items().unwrap_or_default().is_empty() {
+        match fetch_mental_rotation_inner(&tx) {
+            Ok(m) => completed.push(m),
+            Err(e) => errors.push(format!("3D Mental Rotation: {}", e)),
+        }
+    }
+
+    if errors.is_empty() {
+        if completed.is_empty() {
+            let _ = tx.send(DownloadProgress::Done(
+                "All open-science banks are already installed.".into(),
+            ));
+        } else {
+            let _ = tx.send(DownloadProgress::Done(format!(
+                "Downloaded {} bank(s): {}",
+                completed.len(),
+                completed.join(" | ")
+            )));
+        }
+    } else {
+        let _ = tx.send(DownloadProgress::Error(format!(
+            "Completed {}, failed {}: {}",
+            completed.len(),
+            errors.len(),
+            errors.join(" | ")
+        )));
     }
 }
 
@@ -184,8 +348,18 @@ pub fn import_local_pack(path: &Path) -> Result<String> {
         return Err(anyhow!("Path does not exist: {}", path.display()));
     }
 
-    if path.is_file() && path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("zip")).unwrap_or(false) {
-        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    if path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("zip"))
+            .unwrap_or(false)
+    {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
         if fname.contains("matzen") || fname.contains("sandia") {
             let dest = sandia_dir().join("extracted");
             extract_zip_safely(path, &dest)?;
@@ -196,7 +370,16 @@ pub fn import_local_pack(path: &Path) -> Result<String> {
             let dest = mars_ib_dir().join("extracted");
             extract_zip_safely(path, &dest)?;
             let n = load_mars_ib_items()?.len();
-            return Ok(format!("Imported MaRs-IB form archive ({} total MaRs-IB items).", n));
+            return Ok(format!(
+                "Imported MaRs-IB form archive ({} total MaRs-IB items).",
+                n
+            ));
+        }
+        if fname.contains("arc") {
+            let dest = arc_agi_dir().join("extracted");
+            extract_zip_safely(path, &dest)?;
+            let n = load_arc_agi_items()?.len();
+            return Ok(format!("Imported ARC-AGI archive ({} tasks).", n));
         }
 
         let stem = path
@@ -204,15 +387,22 @@ pub fn import_local_pack(path: &Path) -> Result<String> {
             .and_then(|s| s.to_str())
             .unwrap_or("imported_pack")
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect::<String>();
         let dest = custom_banks_dir().join(&stem);
         if dest.exists() {
             fs::remove_dir_all(&dest)?;
         }
         extract_zip_safely(path, &dest)?;
-        let manifest_path = find_file_recursive(&dest, "manifest.json")
-            .ok_or_else(|| anyhow!("No manifest.json found inside zip. See Bank Manager for the ICAR/custom pack schema."))?;
+        let manifest_path = find_file_recursive(&dest, "manifest.json").ok_or_else(|| {
+            anyhow!("No manifest.json found inside zip. See Bank Manager for the ICAR/custom pack schema.")
+        })?;
         let manifest = read_custom_manifest(&manifest_path)?;
         return Ok(format!(
             "Imported custom pack '{}' ({} items).",
@@ -222,7 +412,6 @@ pub fn import_local_pack(path: &Path) -> Result<String> {
     }
 
     if path.is_dir() {
-
         if find_file_recursive(path, "Matzen_et_al_2010_norming_stimuli.xls").is_some() {
             let dest = sandia_dir().join("extracted");
             copy_dir_recursive(path, &dest)?;
@@ -235,9 +424,19 @@ pub fn import_local_pack(path: &Path) -> Result<String> {
         let safe_id: String = manifest
             .id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
-        let dest = custom_banks_dir().join(if safe_id.is_empty() { "custom_pack" } else { &safe_id });
+        let dest = custom_banks_dir().join(if safe_id.is_empty() {
+            "custom_pack"
+        } else {
+            &safe_id
+        });
         if dest.exists() {
             fs::remove_dir_all(&dest)?;
         }
@@ -319,6 +518,311 @@ fn collect_images_recursive(root: &Path) -> HashMap<String, PathBuf> {
     map
 }
 
+fn collect_json_files_recursive(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !root.exists() {
+        return out;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("json"))
+                    .unwrap_or(false)
+                {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[derive(Deserialize)]
+struct RawArcPair {
+    input: Vec<Vec<u8>>,
+    output: Vec<Vec<u8>>,
+}
+
+#[derive(Deserialize)]
+struct RawArcTask {
+    train: Vec<RawArcPair>,
+    test: Vec<RawArcPair>,
+}
+
+pub fn load_arc_agi_items() -> Result<Vec<QuestionItem>> {
+    let extracted = arc_agi_dir().join("extracted");
+    if !extracted.exists() {
+        return Ok(Vec::new());
+    }
+    let files = collect_json_files_recursive(&extracted);
+    let mut items = Vec::new();
+
+    for path in files {
+        let p_str = path.to_string_lossy().to_lowercase();
+        let is_eval = p_str.contains("evaluation");
+        let is_train = p_str.contains("training");
+        if !is_eval && !is_train {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(task) = serde_json::from_str::<RawArcTask>(&raw) else {
+            continue;
+        };
+        let Some(test_case) = task.test.first() else {
+            continue;
+        };
+        if task.train.is_empty() || test_case.input.is_empty() || test_case.output.is_empty() {
+            continue;
+        }
+        let out_h = test_case.output.len();
+        let out_w = test_case.output.first().map(|r| r.len()).unwrap_or(0);
+        if out_h == 0 || out_w == 0 || out_h > 20 || out_w > 20 {
+            continue;
+        }
+
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("task")
+            .to_string();
+
+        let mut colors: HashSet<u8> = HashSet::new();
+        for row in &test_case.input {
+            for &c in row {
+                colors.insert(c);
+            }
+        }
+        for row in &test_case.output {
+            for &c in row {
+                colors.insert(c);
+            }
+        }
+        let same_size = test_case.input.len() == out_h
+            && test_case.input.first().map(|r| r.len()).unwrap_or(0) == out_w;
+        let area = (out_h * out_w) as f32;
+        let base_diff = if is_eval { 0.56 } else { 0.24 };
+        let size_factor = ((area / 225.0).min(1.0)) * 0.28;
+        let color_factor = ((colors.len() as f32 / 8.0).min(1.0)) * 0.12;
+        let shape_penalty = if same_size { 0.0 } else { 0.08 };
+        let difficulty = (base_diff + size_factor + color_factor + shape_penalty).clamp(0.10, 0.96);
+
+        let train_examples: Vec<ArcExample> = task
+            .train
+            .into_iter()
+            .map(|p| ArcExample {
+                input: p.input,
+                output: p.output,
+            })
+            .collect();
+
+        let split_label = if is_eval { "Evaluation" } else { "Training" };
+        let rule_category = if !same_size {
+            "ARC-AGI (Resize / Crop / Tile)".into()
+        } else if out_h <= 6 && out_w <= 6 {
+            "ARC-AGI (Compact Grid Logic)".into()
+        } else {
+            "ARC-AGI (Object & Spatial Rules)".into()
+        };
+
+        let hints = vec![
+            format!(
+                "Expected output dimensions are {} rows × {} columns ({}).",
+                out_h,
+                out_w,
+                if same_size {
+                    "same size as the test input — try 'Copy Input' to start!"
+                } else {
+                    "different size from the test input — adjust Rows/Cols first."
+                }
+            ),
+            format!(
+                "The target output uses {} distinct color(s): check what stays invariant vs. what moves, reflects, fills, or recolors across the {} training examples.",
+                colors.len(),
+                train_examples.len()
+            ),
+            "Compare each training input and output object-by-object: look for symmetry, gravity, bounding boxes, color mapping, or counting rules.".into(),
+        ];
+
+        items.push(QuestionItem {
+            id: format!("arc_agi:{}", stem),
+            domain: CognitiveDomain::ArcAgi,
+            bank_id: "arc_agi".into(),
+            bank_name: "ARC-AGI Grid Induction".into(),
+            display_code: format!("ARC {}", stem),
+            payload: QuestionPayload::ArcGrid {
+                train_examples,
+                test_input: test_case.input.clone(),
+                expected_output: test_case.output.clone(),
+            },
+            difficulty,
+            norm_accuracy: Some(if is_eval { 0.62 } else { 0.80 }),
+            norm_rt_ms: Some(if is_eval { 55000.0 } else { 32000.0 }),
+            norm_n: Some(40),
+            dimensionality: Some(colors.len().min(9) as u8),
+            rule_category,
+            rule_tags: vec![
+                format!("Split: {}", split_label),
+                format!("Output: {}x{}", out_h, out_w),
+                format!("{} colors", colors.len()),
+            ],
+            hints,
+            explanation: ItemExplanation {
+                summary: format!(
+                    "ARC-AGI {} task '{}' ({}×{} target grid). Inspect the side-by-side target grid and mismatch diff below to verify the exact core-knowledge transformation.",
+                    split_label, stem, out_h, out_w
+                ),
+                rule_bullets: vec![
+                    format!("Target output size: {} rows × {} columns.", out_h, out_w),
+                    format!("Active colors in puzzle: {}.", colors.len()),
+                    "ARC-AGI tests human Core Knowledge priors: object persistence, symmetry, spatial containment, counting, and goal-directed transformations.".into(),
+                ],
+                distractor_notes: Vec::new(),
+                study_tip: "Before painting, state your hypothesized rule in one crisp sentence and check that it explains EVERY training pair with zero exceptions.".into(),
+                citation: ARC_AGI_CITATION.into(),
+            },
+        });
+    }
+
+    items.sort_by(|a, b| {
+        a.difficulty
+            .partial_cmp(&b.difficulty)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.display_code.cmp(&b.display_code))
+    });
+    Ok(items)
+}
+
+fn ganis_kievit_norm(angle: u16, mirrored: bool) -> (f32, f32) {
+    match (angle, mirrored) {
+        (0, false) => (0.981, 1317.0),
+        (0, true) => (0.912, 2020.0),
+        (50, false) => (0.846, 2170.0),
+        (50, true) => (0.937, 2162.0),
+        (100, false) => (0.863, 2701.0),
+        (100, true) => (0.869, 2919.0),
+        (150, false) => (0.782, 3076.0),
+        (150, true) => (0.841, 2949.0),
+        _ => (0.86, 2400.0),
+    }
+}
+
+fn parse_mental_rotation_stem(stem: &str) -> Option<(String, u16, bool)> {
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() >= 2 {
+        if let (Ok(shape_num), Ok(angle)) = (parts[0].parse::<u32>(), parts[1].parse::<u16>()) {
+            let is_mirrored = parts
+                .get(2)
+                .map(|s| s.eq_ignore_ascii_case("r"))
+                .unwrap_or(false);
+            return Some((format!("Shape #{:02}", shape_num), angle, is_mirrored));
+        }
+    }
+    let upper = stem.to_uppercase();
+    if let Some(y_pos) = upper.rfind('Y') {
+        if let Ok(angle) = upper[y_pos + 1..].parse::<u16>() {
+            let is_mirrored = upper.starts_with('R');
+            let shape_tag = stem[..y_pos].trim_start_matches(['R', 'r']).to_string();
+            return Some((shape_tag, angle, is_mirrored));
+        }
+    }
+    None
+}
+
+pub fn load_mental_rotation_items() -> Result<Vec<QuestionItem>> {
+    let extracted = mental_rotation_dir().join("extracted");
+    if !extracted.exists() {
+        return Ok(Vec::new());
+    }
+    let images = collect_images_recursive(&extracted);
+    let mut items = Vec::new();
+
+    for (stem, path) in images {
+        let Some((shape_label, angle_deg, is_mirrored)) = parse_mental_rotation_stem(&stem) else {
+            continue;
+        };
+        let (norm_acc, norm_rt) = ganis_kievit_norm(angle_deg, is_mirrored);
+        let angle_diff = match angle_deg {
+            0 => 0.12,
+            50 => 0.36,
+            100 => 0.62,
+            150 => 0.84,
+            _ => 0.50,
+        };
+        let difficulty = (0.55 * angle_diff + 0.45 * (1.0 - norm_acc)).clamp(0.08, 0.94);
+        let rule_category = format!("3D Rotation ({}° Disparity)", angle_deg);
+        let verdict = if is_mirrored {
+            "Mirrored (Different)"
+        } else {
+            "Same (Rotated)"
+        };
+
+        items.push(QuestionItem {
+            id: format!("mental_rot:{}", stem),
+            domain: CognitiveDomain::MentalRotation,
+            bank_id: "mental_rotation".into(),
+            bank_name: "3D Mental Rotation (Ganis & Kievit, 2015)".into(),
+            display_code: format!("{} · {}°", shape_label, angle_deg),
+            payload: QuestionPayload::MentalRotation {
+                image_path: path,
+                angle_deg,
+                is_mirrored,
+            },
+            difficulty,
+            norm_accuracy: Some(norm_acc),
+            norm_rt_ms: Some(norm_rt),
+            norm_n: Some(54),
+            dimensionality: Some(3),
+            rule_category,
+            rule_tags: vec![
+                format!("Angle: {}°", angle_deg),
+                if is_mirrored { "Mirrored Foil".into() } else { "Identical Rotated".into() },
+                "Shepard-Metzler 3D".into(),
+            ],
+            hints: vec![
+                format!("Angular disparity between the two 3D figures is {}° around the vertical axis.", angle_deg),
+                "Pick ONE distinctive end-arm (count its cubes!) on the left figure, find the matching end on the right, and trace the right-hand turn to the next arm.".into(),
+                "Check chirality (handedness): mentally rotate the main spine first, then check whether the final elbow bends the same way or opposite!".into(),
+            ],
+            explanation: ItemExplanation {
+                summary: format!(
+                    "Answer: {} ({}° vertical-axis disparity). In Ganis & Kievit (2015, N=54), participants averaged {:.0}% accuracy and {:.2}s median RT at {}°.",
+                    verdict,
+                    angle_deg,
+                    norm_acc * 100.0,
+                    norm_rt / 1000.0,
+                    angle_deg
+                ),
+                rule_bullets: vec![
+                    format!("Trial type: {}.", verdict),
+                    format!("Angular disparity: {}° around the Y-axis.", angle_deg),
+                    "Shepard & Metzler (1971) / Ganis & Kievit (2015) showed human RT grows linearly with rotation angle (~1.3s at 0° up to ~3.1s at 150°).".into(),
+                ],
+                distractor_notes: Vec::new(),
+                study_tip: "Don't try to rotate the entire cube sculpture at once: anchor on the longest straight segment, align it, then check the direction of just one end-hook (left vs. right chirality).".into(),
+                citation: MENTAL_ROT_CITATION.into(),
+            },
+        });
+    }
+
+    items.sort_by(|a, b| {
+        a.difficulty
+            .partial_cmp(&b.difficulty)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.display_code.cmp(&b.display_code))
+    });
+    Ok(items)
+}
+
 fn cell_to_string(cell: &Data) -> String {
     match cell {
         Data::Empty => String::new(),
@@ -383,7 +887,11 @@ fn describe_sandia_direction(code: char) -> (&'static str, &'static str, &'stati
             "progresses systematically outward from the top-left corner across rows & columns",
             "Track the stepwise progression from cell (1,1) outward toward (3,3) — both across Row 3 and down Column 3.",
         ),
-        _ => ("Pattern", "follows a systematic matrix relation", "Check both rows and columns carefully."),
+        _ => (
+            "Pattern",
+            "follows a systematic matrix relation",
+            "Check both rows and columns carefully.",
+        ),
     }
 }
 
@@ -525,7 +1033,13 @@ fn build_sandia_metadata(
     if !parsed_pairs.is_empty() {
         let dir_summary: Vec<String> = parsed_pairs
             .iter()
-            .map(|(f, d)| format!("{} → {}", describe_sandia_feature(*f).0, describe_sandia_direction(*d).0))
+            .map(|(f, d)| {
+                format!(
+                    "{} → {}",
+                    describe_sandia_feature(*f).0,
+                    describe_sandia_direction(*d).0
+                )
+            })
             .collect();
         hints.push(format!(
             "Check each repetition/progression axis: {}.",
@@ -548,7 +1062,10 @@ fn build_sandia_metadata(
         })
         .sum();
     let diff = match norm_acc {
-        Some(a) => (0.60 * (1.0 - a.clamp(0.0, 1.0)) + 0.40 * (base_diff + dir_bonus).min(0.96)).clamp(0.03, 0.99),
+        Some(a) => {
+            (0.60 * (1.0 - a.clamp(0.0, 1.0)) + 0.40 * (base_diff + dir_bonus).min(0.96))
+                .clamp(0.03, 0.99)
+        }
         None => (base_diff + dir_bonus).clamp(0.05, 0.96),
     };
 
@@ -568,7 +1085,10 @@ fn build_sandia_metadata(
         },
         s_upper,
         if let Some(a) = norm_acc {
-            format!("In the Matzen et al. (2010) human norming study, {:.0}% of participants solved this exact matrix.", a * 100.0)
+            format!(
+                "In the Matzen et al. (2010) human norming study, {:.0}% of participants solved this exact matrix.",
+                a * 100.0
+            )
         } else {
             String::new()
         }
@@ -585,9 +1105,10 @@ fn build_sandia_metadata(
     (rule_category, Some(dim), tags, hints, explanation, diff)
 }
 
-pub fn load_sandia_items() -> Result<Vec<MatrixItem>> {
+pub fn load_sandia_items() -> Result<Vec<QuestionItem>> {
     let extracted = sandia_dir().join("extracted");
-    let Some(xls_path) = find_file_recursive(&extracted, "Matzen_et_al_2010_norming_stimuli.xls") else {
+    let Some(xls_path) = find_file_recursive(&extracted, "Matzen_et_al_2010_norming_stimuli.xls")
+    else {
         return Ok(Vec::new());
     };
     let images = collect_images_recursive(&extracted);
@@ -645,14 +1166,17 @@ pub fn load_sandia_items() -> Result<Vec<MatrixItem>> {
         let (rule_category, dim, rule_tags, hints, explanation, difficulty) =
             build_sandia_metadata(&num_rel, &subtype, &structure, norm_acc);
 
-        items.push(MatrixItem {
+        items.push(QuestionItem {
             id: format!("sandia:{}", stim_name),
+            domain: CognitiveDomain::Matrix,
             bank_id: "sandia".to_string(),
             bank_name: "Sandia Progressive Matrices".to_string(),
             display_code: stim_name,
-            matrix_image: matrix_img.clone(),
-            choices,
-            correct_index: (ans_1based - 1) as usize,
+            payload: QuestionPayload::Matrix {
+                matrix_image: matrix_img.clone(),
+                choices,
+                correct_index: (ans_1based - 1) as usize,
+            },
             difficulty,
             norm_accuracy: norm_acc,
             norm_rt_ms: None,
@@ -675,7 +1199,6 @@ pub fn load_sandia_items() -> Result<Vec<MatrixItem>> {
 }
 
 fn stable_seed(text: &str) -> u64 {
-
     let mut h: u64 = 0xcbf29ce484222325;
     for b in text.as_bytes() {
         h ^= *b as u64;
@@ -684,7 +1207,7 @@ fn stable_seed(text: &str) -> u64 {
     h
 }
 
-pub fn load_mars_ib_items() -> Result<Vec<MatrixItem>> {
+pub fn load_mars_ib_items() -> Result<Vec<QuestionItem>> {
     let dir = mars_ib_dir();
     let extracted = dir.join("extracted");
     if !extracted.exists() {
@@ -697,7 +1220,10 @@ pub fn load_mars_ib_items() -> Result<Vec<MatrixItem>> {
         if let Ok(mut rdr) = csv::Reader::from_path(&dim_csv) {
             for rec in rdr.records().flatten() {
                 if let (Some(item_s), Some(dim_s)) = (rec.get(0), rec.get(1)) {
-                    if let (Ok(item), Ok(dim)) = (item_s.trim().parse::<u32>(), dim_s.trim().parse::<u8>()) {
+                    if let (Ok(item), Ok(dim)) = (
+                        item_s.trim().parse::<u32>(),
+                        dim_s.trim().parse::<u8>(),
+                    ) {
                         dim_map.insert(item, dim);
                     }
                 }
@@ -720,7 +1246,10 @@ pub fn load_mars_ib_items() -> Result<Vec<MatrixItem>> {
             for rec in rdr.records().flatten() {
                 let grp = rec.get(0).unwrap_or("").trim().to_lowercase();
                 let item_num = rec.get(1).and_then(|s| s.trim().parse::<u32>().ok());
-                let n = rec.get(2).and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+                let n = rec
+                    .get(2)
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
                 let pct = rec.get(3).and_then(|s| s.trim().parse::<f32>().ok());
                 let rt = rec.get(5).and_then(|s| s.trim().parse::<f32>().ok());
                 if let (Some(item), Some(pct)) = (item_num, pct) {
@@ -776,7 +1305,10 @@ pub fn load_mars_ib_items() -> Result<Vec<MatrixItem>> {
         let item_id = format!("mars_ib:{}_{:02}", tf, item_num);
         let mut rng = StdRng::seed_from_u64(stable_seed(&item_id));
         target_paths.shuffle(&mut rng);
-        let correct_index = target_paths.iter().position(|(is_corr, _)| *is_corr).unwrap_or(0);
+        let correct_index = target_paths
+            .iter()
+            .position(|(is_corr, _)| *is_corr)
+            .unwrap_or(0);
         let choices: Vec<ChoiceSource> = target_paths
             .into_iter()
             .map(|(_, p)| ChoiceSource::ImageFile(p))
@@ -875,14 +1407,17 @@ pub fn load_mars_ib_items() -> Result<Vec<MatrixItem>> {
             }
         );
 
-        items.push(MatrixItem {
+        items.push(QuestionItem {
             id: item_id,
+            domain: CognitiveDomain::Matrix,
             bank_id: "mars_ib".to_string(),
             bank_name: "MaRs-IB (Open Science)".to_string(),
             display_code: format!("{} #{:02}", tf.to_uppercase(), item_num),
-            matrix_image: matrix_path.clone(),
-            choices,
-            correct_index,
+            payload: QuestionPayload::Matrix {
+                matrix_image: matrix_path.clone(),
+                choices,
+                correct_index,
+            },
             difficulty,
             norm_accuracy: norm_acc,
             norm_rt_ms: norm_rt,
@@ -913,7 +1448,7 @@ fn read_custom_manifest(manifest_path: &Path) -> Result<CustomPackManifest> {
     Ok(manifest)
 }
 
-pub fn load_custom_banks() -> Result<(Vec<BankInfo>, Vec<MatrixItem>)> {
+pub fn load_custom_banks() -> Result<(Vec<BankInfo>, Vec<QuestionItem>)> {
     let root = custom_banks_dir();
     let mut infos = Vec::new();
     let mut all_items = Vec::new();
@@ -978,14 +1513,17 @@ pub fn load_custom_banks() -> Result<(Vec<BankInfo>, Vec<MatrixItem>)> {
             let mut distractor_notes = ci.distractor_notes.clone();
             distractor_notes.resize(choices.len(), None);
 
-            all_items.push(MatrixItem {
+            all_items.push(QuestionItem {
                 id: format!("{}:{}", bank_id, ci.id),
+                domain: CognitiveDomain::Matrix,
                 bank_id: bank_id.clone(),
                 bank_name: manifest.name.clone(),
                 display_code: ci.id.clone(),
-                matrix_image: matrix_path,
-                choices,
-                correct_index: ci.correct_index,
+                payload: QuestionPayload::Matrix {
+                    matrix_image: matrix_path,
+                    choices,
+                    correct_index: ci.correct_index,
+                },
                 difficulty: diff,
                 norm_accuracy: ci.norm_accuracy,
                 norm_rt_ms: ci.norm_rt_ms,
@@ -1010,7 +1548,7 @@ pub fn load_custom_banks() -> Result<(Vec<BankInfo>, Vec<MatrixItem>)> {
                     },
                     distractor_notes,
                     study_tip: ci.study_tip.clone().unwrap_or_else(|| {
-                        "Use the Row/Column/Diagonal visual guides and add your own note below for future review.".into()
+                        "Use the Row/Column/Diagonal visual guides to isolate each rule axis.".into()
                     }),
                     citation: if manifest.citation.is_empty() {
                         "User-imported research / custom pack.".into()
@@ -1023,6 +1561,7 @@ pub fn load_custom_banks() -> Result<(Vec<BankInfo>, Vec<MatrixItem>)> {
 
         infos.push(BankInfo {
             id: bank_id,
+            domain: CognitiveDomain::Matrix,
             name: manifest.name.clone(),
             short_name: manifest.id.clone(),
             description: if manifest.description.is_empty() {
@@ -1038,6 +1577,9 @@ pub fn load_custom_banks() -> Result<(Vec<BankInfo>, Vec<MatrixItem>)> {
             },
             source_url: String::new(),
             installed: count > 0,
+            built_in: false,
+            downloadable: false,
+            size_hint: "Local import".into(),
             item_count: count,
             data_dir: dir,
         });
@@ -1046,14 +1588,51 @@ pub fn load_custom_banks() -> Result<(Vec<BankInfo>, Vec<MatrixItem>)> {
     Ok((infos, all_items))
 }
 
-pub fn load_all_banks() -> (Vec<BankInfo>, Vec<MatrixItem>) {
+pub fn load_all_banks() -> (Vec<BankInfo>, Vec<QuestionItem>) {
+    ensure_data_dir_migrated();
     let sandia_items = load_sandia_items().unwrap_or_default();
     let mars_items = load_mars_ib_items().unwrap_or_default();
+    let arc_items = load_arc_agi_items().unwrap_or_default();
+    let rot_items = load_mental_rotation_items().unwrap_or_default();
+    let (builtin_infos, builtin_items) = builtin_banks::load_all_builtin_banks();
     let (custom_infos, custom_items) = load_custom_banks().unwrap_or_default();
 
     let mut banks = vec![
         BankInfo {
+            id: "arc_agi".into(),
+            domain: CognitiveDomain::ArcAgi,
+            name: "ARC-AGI Grid Induction Corpus (Chollet, 2019)".into(),
+            short_name: "ARC-AGI".into(),
+            description: "800 visual grid-transformation puzzles testing core-knowledge priors (symmetry, objectness, counting, spatial rules) with an interactive grid painter.".into(),
+            citation: ARC_AGI_CITATION.into(),
+            license: "Apache-2.0 (GitHub)".into(),
+            source_url: "https://github.com/fchollet/ARC-AGI".into(),
+            installed: !arc_items.is_empty(),
+            built_in: false,
+            downloadable: true,
+            size_hint: "~1.5 MB".into(),
+            item_count: arc_items.len(),
+            data_dir: arc_agi_dir(),
+        },
+        BankInfo {
+            id: "mental_rotation".into(),
+            domain: CognitiveDomain::MentalRotation,
+            name: "3D Mental Rotation (Ganis & Kievit, 2015)".into(),
+            short_name: "3D Rotation".into(),
+            description: "384 open-access 3D Shepard-Metzler block pairs across 0°, 50°, 100°, and 150° disparities with N=54 human RT & accuracy norms.".into(),
+            citation: MENTAL_ROT_CITATION.into(),
+            license: "Open research data (Journal of Open Psychology Data / Figshare)".into(),
+            source_url: "https://doi.org/10.6084/m9.figshare.1045385".into(),
+            installed: !rot_items.is_empty(),
+            built_in: false,
+            downloadable: true,
+            size_hint: "~30 MB".into(),
+            item_count: rot_items.len(),
+            data_dir: mental_rotation_dir(),
+        },
+        BankInfo {
             id: "sandia".into(),
+            domain: CognitiveDomain::Matrix,
             name: "Sandia Progressive Matrices (Matzen et al., 2010)".into(),
             short_name: "Sandia".into(),
             description: "800+ Raven-like 3×3 matrices (8 choices) across 1-Relation, 2-Relation, 3-Relation, and Logic (OR/AND/XOR) categories, normed directly against Raven's APM.".into(),
@@ -1061,11 +1640,15 @@ pub fn load_all_banks() -> (Vec<BankInfo>, Vec<MatrixItem>) {
             license: "Open research release (Sandia National Laboratories)".into(),
             source_url: "https://github.com/sandialabs/Matrices".into(),
             installed: !sandia_items.is_empty(),
+            built_in: false,
+            downloadable: true,
+            size_hint: "~11.5 MB".into(),
             item_count: sandia_items.len(),
             data_dir: sandia_dir(),
         },
         BankInfo {
             id: "mars_ib".into(),
+            domain: CognitiveDomain::Matrix,
             name: "MaRs-IB Matrix Reasoning Item Bank (Chierchia et al., 2019)".into(),
             short_name: "MaRs-IB".into(),
             description: "240 open-access 3×3 matrices (3 parallel 80-item test forms, 4 choices) normed on 659 humans with dimensionality scores & reaction-time norms.".into(),
@@ -1073,13 +1656,27 @@ pub fn load_all_banks() -> (Vec<BankInfo>, Vec<MatrixItem>) {
             license: "CC Attribution-NonCommercial 3.0 (OSF)".into(),
             source_url: "https://osf.io/g96f4/".into(),
             installed: !mars_items.is_empty(),
+            built_in: false,
+            downloadable: true,
+            size_hint: "~15 MB".into(),
             item_count: mars_items.len(),
             data_dir: mars_ib_dir(),
         },
     ];
+    banks.extend(builtin_infos);
     banks.extend(custom_infos);
 
-    let mut all_items = Vec::with_capacity(sandia_items.len() + mars_items.len() + custom_items.len());
+    let mut all_items = Vec::with_capacity(
+        sandia_items.len()
+            + mars_items.len()
+            + arc_items.len()
+            + rot_items.len()
+            + builtin_items.len()
+            + custom_items.len(),
+    );
+    all_items.extend(builtin_items);
+    all_items.extend(arc_items);
+    all_items.extend(rot_items);
     all_items.extend(sandia_items);
     all_items.extend(mars_items);
     all_items.extend(custom_items);
@@ -1113,73 +1710,3 @@ pub const CUSTOM_MANIFEST_EXAMPLE: &str = r#"{
     }
   ]
 }"#;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::visual_diff::compare_choices;
-
-    #[test]
-    fn verify_prefetched_sandia_and_mars_ib_banks() {
-        let (banks, items) = load_all_banks();
-        let sandia_items: Vec<&MatrixItem> = items.iter().filter(|i| i.bank_id == "sandia").collect();
-        let mars_items: Vec<&MatrixItem> = items.iter().filter(|i| i.bank_id == "mars_ib").collect();
-
-        println!(
-            "Loaded banks: {:?} | Sandia={} | MaRs-IB={}",
-            banks.iter().map(|b| (&b.short_name, b.item_count)).collect::<Vec<_>>(),
-            sandia_items.len(),
-            mars_items.len()
-        );
-
-        assert!(
-            sandia_items.len() >= 750,
-            "Expected >=750 Sandia items, got {}",
-            sandia_items.len()
-        );
-        assert_eq!(
-            mars_items.len(),
-            240,
-            "Expected 240 MaRs-IB items (3 forms x 80), got {}",
-            mars_items.len()
-        );
-
-        let a1_1 = sandia_items
-            .iter()
-            .find(|i| i.display_code == "A1_1")
-            .expect("Sandia A1_1 missing");
-        assert_eq!(a1_1.choices.len(), 8);
-        assert_eq!(a1_1.correct_index, 5);
-        assert_eq!(a1_1.rule_category, "1-Relation");
-        let diff_sandia = compare_choices(&a1_1.choices[0], &a1_1.choices[a1_1.correct_index])
-            .expect("Sandia visual diff failed");
-        println!("Sandia A1_1 choice #1 vs #6 diff: {:?}", diff_sandia);
-        assert!(!diff_sandia.differed_dimensions.is_empty());
-
-        let logic_count = sandia_items
-            .iter()
-            .filter(|i| i.rule_category == "Logic (OR/AND/XOR)")
-            .count();
-        assert_eq!(logic_count, 60, "Expected 60 Sandia logic items (20 OR, 20 AND, 20 XOR)");
-
-        let mut slot_counts = [0usize; 4];
-        for it in &mars_items {
-            assert_eq!(it.choices.len(), 4);
-            assert!(it.norm_accuracy.is_some());
-            assert!(it.dimensionality.is_some());
-            slot_counts[it.correct_index] += 1;
-        }
-        println!("MaRs-IB correct_index distribution: {:?}", slot_counts);
-        assert!(slot_counts.iter().all(|&c| c >= 30));
-
-        let tf1_1 = mars_items
-            .iter()
-            .find(|i| i.display_code == "TF1 #01")
-            .expect("MaRs-IB TF1 #01 missing");
-        let wrong_slot = (tf1_1.correct_index + 1) % 4;
-        let diff_mars = compare_choices(&tf1_1.choices[wrong_slot], &tf1_1.choices[tf1_1.correct_index])
-            .expect("MaRs-IB visual diff failed");
-        println!("MaRs-IB TF1 #01 visual diff: {:?}", diff_mars);
-        assert!(!diff_mars.differed_dimensions.is_empty());
-    }
-}

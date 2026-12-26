@@ -1,5 +1,8 @@
 mod app;
 mod banks;
+mod builtin_banks;
+mod builtin_data;
+mod domain_widgets;
 mod icons;
 mod model;
 mod storage;
@@ -11,6 +14,8 @@ use app::{handle_key, poll_app, view, AppState};
 use rune::{App, AppSpec, Titlebar};
 
 fn main() {
+    banks::ensure_data_dir_migrated();
+
     std::panic::set_hook(Box::new(|info| {
         let log_path = banks::app_data_dir().join("last_crash.log");
         let _ = std::fs::create_dir_all(banks::app_data_dir());
@@ -27,14 +32,9 @@ fn main() {
     rune::set_app_id("brain-training");
 
     let spec = AppSpec {
-        min_size: Some((960.0, 660.0)),
+        min_size: Some((980.0, 680.0)),
         poll: Some(poll_app),
-        ..AppSpec::new(
-            "Raven's Progressive Matrices Trainer",
-            (1260.0, 840.0),
-            AppState::init,
-            view,
-        )
+        ..AppSpec::new("Brain Training", (1280.0, 860.0), AppState::init, view)
     };
 
     App::new(spec)

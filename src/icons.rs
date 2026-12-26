@@ -214,3 +214,39 @@ pub static LAYERS: Icon = Icon {
     view: 24.0,
     body: r#"<polygon points="12,3 2,8 12,13 22,8" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M2 13l10 5 10-5M2 18l10 5 10-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+pub static GRID: Icon = Icon {
+    name: "grid",
+    view: 24.0,
+    body: r#"<rect x="3" y="3" width="7" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="2"/><rect x="14" y="3" width="7" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="2"/><rect x="3" y="14" width="7" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="2"/><rect x="14" y="14" width="7" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
+pub static CUBE: Icon = Icon {
+    name: "cube",
+    view: 24.0,
+    body: r#"<path d="M12 2l8.5 5v10L12 22l-8.5-5V7L12 2zM12 22V12M20.5 7L12 12 3.5 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static TYPE_ICON: Icon = Icon {
+    name: "type",
+    view: 24.0,
+    body: r#"<path d="M4 7V4h16v3M9 20h6M12 4v16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static SCALE: Icon = Icon {
+    name: "scale",
+    view: 24.0,
+    body: r#"<path d="M12 3v18M5 7h14M7 7l-3 7h6l-3-7zM17 7l-3 7h6l-3-7zM8 21h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static FLASK: Icon = Icon {
+    name: "flask",
+    view: 24.0,
+    body: r#"<path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static ZAP: Icon = Icon {
+    name: "zap",
+    view: 24.0,
+    body: r#"<polygon points="13,2 3,14 12,14 11,22 21,10 12,10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

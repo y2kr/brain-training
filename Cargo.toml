@@ -2,7 +2,7 @@
 name = "matrix_test"
 version = "0.1.0"
 edition = "2024"
-description = "Interactive Raven's Progressive Matrices trainer & exam simulator in Rune using open-science research banks."
+description = "Cross-platform multi-domain cognitive trainer in Rune using open-science human-normed datasets."
 
 [dependencies]
 anyhow = "1.0"
