@@ -4,7 +4,7 @@ A desktop app for Mac and Linux filled with fun, genuinely thought-provoking puz
 
 ![Learn Mode with Visual Explanations](assets/screenshot.png)
 
-## What You Can Play
+## Puzzles
 
 Over 250 puzzles are ready the moment you open the app, with thousands more available in one click:
 
@@ -16,7 +16,7 @@ Over 250 puzzles are ready the moment you open the app, with thousands more avai
 
 ![Interactive Tower of London Planning Board](assets/screenshot_planning.png)
 
-## Why It's Fun to Use
+## Features
 
 - **Daily Brain Mix** — One click gives you a fresh 12-puzzle workout rotating across different styles of thinking so practice never feels repetitive.
 - **Smart Difficulty ("Flow Zone")** — Automatically adjusts to keep puzzles right in that sweet spot: challenging enough to make you think, never frustratingly out of reach.
@@ -25,7 +25,7 @@ Over 250 puzzles are ready the moment you open the app, with thousands more avai
 
 ![Timed Challenges](assets/screenshot_test.png)
 
-## Getting Started
+## Setup
 
 Works on **macOS** and **Linux** (requires [Rust](https://rustup.rs/) installed):
 
@@ -41,6 +41,6 @@ On **macOS**, you can also create a standalone clickable app (`dist/Brain Traini
 
 *(Add `--install` to copy it straight into your Applications folder.)*
 
-### Unlocking Extra Puzzle Packs
+### Packs
 
 Word connections, logic puzzles, probability traps, rule discovery, and planning boards work immediately. To add the visual image packs (ARC-AGI, 3D Mental Rotation, Sandia, and MaRs-IB), open the **Banks** tab inside the app and click **Download All Missing Banks**.
